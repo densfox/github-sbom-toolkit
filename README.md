@@ -313,6 +313,7 @@ Then type one PURL query per line. Entering a blank line or using Ctrl+C on a bl
 | `--sarif-dir <dir>` | Write SARIF 2.1.0 files per repository (with malware matches) |
 | `--upload-sarif` | Upload generated SARIF to Code Scanning (requires --match-malware & --sarif-dir and a GitHub token) |
 | `--concurrency <n>` | Parallel SBOM fetches (default 5) |
+| `--exclude-archived` | Exclude archived repositories before SBOM collection |
 | `--sbom-delay <ms>` | Delay between SBOM fetch (dependency-graph/sbom) requests (default 5000) |
 | `--light-delay <ms>` | Delay between lightweight metadata calls (listing repos, commit head checks) (default 500) |
 | `--base-url <url>` | GitHub Enterprise Server REST base URL (ends with /api/v3) |
