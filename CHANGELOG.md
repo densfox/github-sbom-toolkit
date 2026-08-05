@@ -12,6 +12,7 @@ Fixed:
 
 - Failed or invalid SBOM refreshes no longer replace the last successful cached SBOM.
 - Cache updates are written atomically, write failures are reported, and repository paths are handled case-insensitively.
+- Structured failures now include retry counts from Octokit's retry and throttling plugins.
 
 ## [2025-12-09] – 0.2.0 - Branch scanning and dependency submission
 

@@ -701,7 +701,7 @@ export class SbomCollector {
     return this.requestFailure(
       source.message ?? "GitHub request failed",
       source.status,
-      source.retryCount ?? retryCount,
+      source.retryCount ?? this.pluginRetryCount(error) ?? retryCount,
       timedOut,
       source.samlRequired === true || this.responseHeaderIncludes(error, "x-github-sso", "required"),
       source.rateLimited === true || this.responseHeaderEquals(error, "x-ratelimit-remaining", "0")
@@ -724,7 +724,7 @@ export class SbomCollector {
         metadata.rateLimited === true || this.responseHeaderEquals(error, "x-ratelimit-remaining", "0")
       ),
       httpStatus,
-      retryCount: typeof metadata.retryCount === "number" ? metadata.retryCount : 0,
+      retryCount: typeof metadata.retryCount === "number" ? metadata.retryCount : this.pluginRetryCount(error) ?? 0,
       timedOut
     };
     this.summary.failures.push(failure);
@@ -755,6 +755,11 @@ export class SbomCollector {
     const response = (error as { response?: { headers?: Record<string, string | number | undefined> } })?.response;
     const value = response?.headers?.[headerName];
     return value !== undefined && String(value).trim().toLowerCase() === expected.toLowerCase();
+  }
+
+  private pluginRetryCount(error: unknown): number | undefined {
+    const retryCount = (error as { request?: { request?: { retryCount?: unknown } } })?.request?.request?.retryCount;
+    return typeof retryCount === "number" ? retryCount : undefined;
   }
 
   private sanitizedFailureMessage(category: CollectionFailureCategory, status?: number): string {

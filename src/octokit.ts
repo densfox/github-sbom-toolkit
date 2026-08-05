@@ -14,11 +14,13 @@ export interface OctokitFactoryOptions {
   suppressSecondaryRateLimitLogs?: boolean;
   onSecondaryRateLimitHit?: (retryAfterSeconds: number) => void; // callback hook
   caBundlePath?: string; // path to PEM file with additional CA(s)
+  requestFetch?: typeof globalThis.fetch; // custom transport, primarily for embedding and tests
+  retryAfterBaseValueMs?: number; // retry delay multiplier (default 1000ms)
 }
 
 const MyOctokit = Octokit.plugin(paginateRest, restEndpointMethods, throttling, retry);
 
-export function createOctokit({ token, baseUrl, userAgentExtra, suppressSecondaryRateLimitLogs, onSecondaryRateLimitHit, caBundlePath }: OctokitFactoryOptions) {
+export function createOctokit({ token, baseUrl, userAgentExtra, suppressSecondaryRateLimitLogs, onSecondaryRateLimitHit, caBundlePath, requestFetch, retryAfterBaseValueMs = 1000 }: OctokitFactoryOptions) {
   const normalize = (raw?: string): string | undefined => {
     if (!raw || !raw.trim()) return undefined; // let Octokit default to api.github.com
     let candidate = raw.trim().replace(/\/$/, "");
@@ -76,9 +78,10 @@ export function createOctokit({ token, baseUrl, userAgentExtra, suppressSecondar
     auth: token,
     baseUrl: normalizedBase,
     userAgent: `github-sbom-toolkit/0.1.0 ${userAgentExtra ?? ""}`.trim(),
-    request: { timeout: 30_000, agent },
-    retry: { doNotRetry: [400, 401, 403, 404] },
+    request: { timeout: 30_000, agent, ...(requestFetch ? { fetch: requestFetch } : {}) },
+    retry: { doNotRetry: [400, 401, 403, 404], retryAfterBaseValue: retryAfterBaseValueMs },
     throttle: {
+      retryAfterBaseValue: retryAfterBaseValueMs,
       onRateLimit: (retryAfter: number, options: unknown, _octokit: unknown, retryCount: number) => {
         const opt = options as { method?: string; url?: string };
         if (retryCount < 2) {
