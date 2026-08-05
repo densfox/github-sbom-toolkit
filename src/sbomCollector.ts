@@ -1,7 +1,7 @@
 import { createOctokit } from "./octokit.js";
 import type { RepositorySbom, CollectionSummary, SbomPackage, Sbom, BranchDependencyDiff, DependencyReviewPackageChange } from "./types.js";
 import * as semver from "semver";
-import { readAll, writeOne } from "./serialization.js";
+import { readAll, resolveCacheScope, writeOne } from "./serialization.js";
 import { submitSnapshotIfPossible } from "./componentSubmission.js";
 // p-limit lacks bundled types in some versions; declare minimal shape
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
@@ -156,7 +156,7 @@ export class SbomCollector {
     // Offline mode: load from directory if provided
     if (this.opts.loadFromDir) {
       // find just the path for a single org or repo, if given
-      const loadPath = this.opts.org ? `${this.opts.loadFromDir}/${this.opts.org}` : this.opts.repo ? `${this.opts.loadFromDir}/${this.opts.repo}` : this.opts.loadFromDir;
+      const loadPath = resolveCacheScope(this.opts.loadFromDir, this.opts.org ?? this.opts.repo);
 
       if (!this.opts.quiet) process.stderr.write(chalk.blue(`Loading SBOMs from cache at ${loadPath}`) + "\n");
 
@@ -215,6 +215,9 @@ export class SbomCollector {
     }
 
     this.summary.repositoryCount = totalRepos;
+    this.summary.successCount = 0;
+    this.summary.failedCount = 0;
+    this.summary.skippedCount = 0;
     this.sbomOverallDeadline = this.opts.sbomOverallTimeoutMs > 0 ? Date.now() + this.opts.sbomOverallTimeoutMs : undefined;
 
     let processed = 0;
@@ -240,7 +243,7 @@ export class SbomCollector {
         process.stderr.write(chalk.blue(`Collecting SBOMs for org ${org}`) + "\n");
       }
       const repos = orgRepoMap[org];
-      const repoNames = new Set(repos.map(r => r.name));
+      const repoNames = new Set(repos.map(r => r.name.toLowerCase()));
       const limit = pLimit(this.opts.concurrency);
       let newSboms: RepositorySbom[] = [];
 
@@ -248,12 +251,13 @@ export class SbomCollector {
         const fullName = `${org}/${repo.name}`;
         const baseline = this.baselineMap.get(fullName.toLowerCase());
         let skipped = false;
+        let refreshFailed = false;
+        let fetched = false;
         let pendingCommitMeta: { sha?: string; date?: string } | undefined;
         if (baseline && baseline.repoPushedAt && repo.pushed_at) {
           try {
             if (new Date(repo.pushed_at) <= new Date(baseline.repoPushedAt)) {
               // repo pushed_at unchanged -> skip
-              newSboms.push(baseline);
               this.summary.skippedCount++;
               this.decisions[fullName] = `Skipping (no new pushes since last fetch)`;
               skipped = true;
@@ -271,7 +275,6 @@ export class SbomCollector {
                     const previousRetrieval = new Date(baseline.retrievedAt).getTime();
                     if (commitTime <= previousRetrieval) {
                       // Default branch head hasn't advanced since last SBOM retrieval -> skip
-                      newSboms.push(baseline);
                       this.summary.skippedCount++;
                       this.decisions[fullName] = `Skipping (default branch commit not newer than previous SBOM: ${commitDate} <= ${baseline.retrievedAt})`;
                       skipped = true;
@@ -299,21 +302,28 @@ export class SbomCollector {
 
         if (!skipped) {
           const res = await this.fetchSbom(org, repo.name, repo);
+          fetched = true;
           if (this.opts.delayMsBetweenRepos) {
             await new Promise(r => setTimeout(r, this.opts.delayMsBetweenRepos));
           }
-          if (pendingCommitMeta) {
+          if (pendingCommitMeta && !res.error) {
             res.defaultBranchCommitSha = pendingCommitMeta.sha;
             res.defaultBranchCommitDate = pendingCommitMeta.date;
           }
-
-          sbom = res;
+          if (res.error && baseline && !baseline.error) {
+            refreshFailed = true;
+            sbom = baseline;
+            this.decisions[fullName] = `Refresh failed; preserving cached SBOM: ${res.error}`;
+          } else {
+            refreshFailed = !!res.error;
+            sbom = res;
+          }
         } else {
           sbom = baseline;
         }
 
         // Branch scanning (optional)
-        if (this.opts.includeBranches && sbom && sbom.sbom) {
+        if (!refreshFailed && this.opts.includeBranches && sbom && sbom.sbom) {
 
           console.debug(chalk.blue(`Scanning branches for ${fullName}...`));
 
@@ -376,12 +386,20 @@ export class SbomCollector {
           }
         }
 
-        if (!sbom || sbom.error) this.summary.failedCount++; else this.summary.successCount++;
-
         // Write freshly fetched SBOM immediately if a cache directory is configured
-        if (sbom && !sbom.error && this.opts.loadFromDir && this.opts.syncSboms && this.opts.loadFromDir.length) {
-          try { writeOne(sbom, { outDir: this.opts.loadFromDir }); } catch { /* ignore write errors */ }
+        let cacheWriteFailed = false;
+        if (fetched && !refreshFailed && sbom && !sbom.error && this.opts.loadFromDir && this.opts.syncSboms && this.opts.loadFromDir.length) {
+          try {
+            writeOne(sbom, { outDir: this.opts.loadFromDir });
+          } catch (error) {
+            cacheWriteFailed = true;
+            const message = `Failed to write SBOM cache for ${fullName}: ${(error as Error).message}`;
+            this.decisions[fullName] = message;
+            console.error(chalk.red(message));
+          }
         }
+
+        if (!sbom || sbom.error || refreshFailed || cacheWriteFailed) this.summary.failedCount++; else this.summary.successCount++;
 
         if (sbom) {
           newSboms.push(sbom);
@@ -392,11 +410,12 @@ export class SbomCollector {
       await Promise.all(tasks);
 
       newSboms = newSboms.filter(s => {
-        const repoToCheck = s.repo.includes("/") ? s.repo.split("/")[1] : s.repo;
+        const repoToCheck = s.repo.includes("/") ? s.repo.split("/")[1].toLowerCase() : s.repo.toLowerCase();
         return repoNames.has(repoToCheck);
       });
       this.sboms.push(...newSboms);
     }
+    this.sboms = Array.from(new Map(this.sboms.map(sbom => [sbom.repo.toLowerCase(), sbom])).values());
     if (this.opts.showProgressBar) process.stdout.write("\n");
     this.summary.finishedAt = new Date().toISOString();
 

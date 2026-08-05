@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import { RepositorySbom } from "./types.js";
+import { BranchDependencyDiff, RepositorySbom } from "./types.js";
 
 export interface SerializeOptions {
   outDir: string;
@@ -9,20 +9,79 @@ export interface SerializeOptions {
 
 export function writeAll(sboms: RepositorySbom[], { outDir, flatten = false }: SerializeOptions) {
   for (const s of sboms) {
-    const repoPath = flatten ? s.repo.replace(/\//g, "-") : s.repo;
-    const fileDir = path.join(outDir, repoPath);
-    const filePath = flatten ? path.join(outDir, `${repoPath}.json`) : path.join(fileDir, "sbom.json");
-    fs.mkdirSync(flatten ? path.dirname(filePath) : fileDir, { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(prepareForWrite(s), null, 2), "utf8");
+    writeOne(s, { outDir, flatten });
   }
 }
 
 export function writeOne(sbom: RepositorySbom, { outDir, flatten = false }: SerializeOptions) {
-  const repoPath = flatten ? sbom.repo.replace(/\//g, "-") : sbom.repo;
-  const fileDir = path.join(outDir, repoPath);
-  const filePath = flatten ? path.join(outDir, `${repoPath}.json`) : path.join(fileDir, "sbom.json");
-  fs.mkdirSync(flatten ? path.dirname(filePath) : fileDir, { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(prepareForWrite(sbom), null, 2), "utf8");
+  assertCacheable(sbom);
+  const filePath = cacheFilePath(outDir, sbom.repo, flatten);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  atomicWriteFile(filePath, JSON.stringify(prepareForWrite(sbom), null, 2));
+}
+
+export function resolveCacheScope(outDir: string, scope?: string): string {
+  if (!scope) return outDir;
+  return resolveCaseInsensitivePath(outDir, cacheSegments(scope, false));
+}
+
+function cacheFilePath(outDir: string, repo: string, flatten: boolean): string {
+  const segments = repoSegments(repo);
+  if (flatten) {
+    const expected = `${segments.join("-").toLowerCase()}.json`;
+    const existing = findCaseInsensitiveEntry(outDir, expected);
+    return path.join(outDir, existing ?? expected);
+  }
+  return path.join(resolveCaseInsensitivePath(outDir, segments), "sbom.json");
+}
+
+function repoSegments(repo: string): string[] {
+  return cacheSegments(repo, true);
+}
+
+function cacheSegments(scope: string, requireRepo: boolean): string[] {
+  const segments = scope.split("/");
+  if ((requireRepo && segments.length !== 2) || (!requireRepo && (segments.length < 1 || segments.length > 2)) ||
+      segments.some(segment => !segment || segment === "." || segment === ".." || segment.includes("\\"))) {
+    throw new Error(`Invalid repository cache key: ${scope}`);
+  }
+  return segments;
+}
+
+function resolveCaseInsensitivePath(base: string, segments: string[]): string {
+  let current = base;
+  for (const segment of segments) {
+    const canonical = segment.toLowerCase();
+    const existing = findCaseInsensitiveEntry(current, canonical, true);
+    current = path.join(current, existing ?? canonical);
+  }
+  return current;
+}
+
+function findCaseInsensitiveEntry(dir: string, expected: string, directoriesOnly = false): string | undefined {
+  if (!fs.existsSync(dir)) return undefined;
+  const match = fs.readdirSync(dir, { withFileTypes: true }).find(entry =>
+    (!directoriesOnly || entry.isDirectory()) && entry.name.toLowerCase() === expected.toLowerCase()
+  );
+  return match?.name;
+}
+
+function atomicWriteFile(filePath: string, contents: string) {
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, contents, "utf8");
+    fs.renameSync(tempPath, filePath);
+  } catch (error) {
+    try { fs.unlinkSync(tempPath); } catch { /* temporary file may not exist */ }
+    throw error;
+  }
+}
+
+function assertCacheable(sbom: RepositorySbom) {
+  if (sbom.error) throw new Error(`Refusing to cache failed SBOM for ${sbom.repo}`);
+  if (!sbom.sbom || typeof sbom.sbom.spdxVersion !== "string" || !Array.isArray(sbom.sbom.packages) || !Array.isArray(sbom.packages)) {
+    throw new Error(`Refusing to cache invalid SPDX SBOM for ${sbom.repo}`);
+  }
 }
 
 export interface ReadOptions {
@@ -42,15 +101,18 @@ export interface ReadOptions {
  */
 export function readAll(dir: string, opts: ReadOptions = {}): RepositorySbom[] {
   const { flatten = false, logParseErrors = false, maxFiles } = opts;
-  const results: RepositorySbom[] = [];
+  const results = new Map<string, RepositorySbom>();
   if (!fs.existsSync(dir)) throw new Error(`Directory not found: ${dir}`);
 
   const pushIfValid = (filePath: string) => {
     try {
       const raw = fs.readFileSync(filePath, "utf8");
-      const obj = reviveAfterRead(JSON.parse(raw));
-      if (obj && obj.repo && Array.isArray(obj.packages)) {
-        results.push(obj as RepositorySbom);
+      const obj = reviveAfterRead(JSON.parse(raw) as unknown);
+      if (isRecord(obj) && typeof obj.repo === "string" && Array.isArray(obj.packages)) {
+        const sbom = obj as unknown as RepositorySbom;
+        const key = sbom.repo.toLowerCase();
+        const existing = results.get(key);
+        if (!existing || Date.parse(sbom.retrievedAt) > Date.parse(existing.retrievedAt)) results.set(key, sbom);
       }
     } catch (e) {
       if (logParseErrors) {
@@ -69,7 +131,7 @@ export function readAll(dir: string, opts: ReadOptions = {}): RepositorySbom[] {
       const baseName = ent.name.slice(0, -5); // remove .json
       if (!baseName.includes('-')) continue;
       pushIfValid(path.join(dir, ent.name));
-      if (maxFiles && results.length >= maxFiles) break;
+      if (maxFiles && results.size >= maxFiles) break;
     }
   } else {
     const visit = (current: string) => {
@@ -78,7 +140,7 @@ export function readAll(dir: string, opts: ReadOptions = {}): RepositorySbom[] {
         const entries = fs.readdirSync(current);
         for (const e of entries) {
           visit(path.join(current, e));
-          if (maxFiles && results.length >= maxFiles) return; // early exit
+          if (maxFiles && results.size >= maxFiles) return; // early exit
         }
       } else if (stat.isFile()) {
         const base = path.basename(current);
@@ -89,29 +151,34 @@ export function readAll(dir: string, opts: ReadOptions = {}): RepositorySbom[] {
     };
     visit(dir);
   }
-  return results;
+  return Array.from(results.values());
 }
 
 // Convert Maps to plain serializable structures before JSON.stringify
 function prepareForWrite(sbom: RepositorySbom): unknown {
-  const clone: any = { ...sbom };
-  if (clone.branchDiffs instanceof Map) {
+  const clone: Record<string, unknown> = { ...sbom };
+  if (sbom.branchDiffs instanceof Map) {
     // store as array of diff objects for backward compatibility
-    clone.branchDiffs = Array.from(clone.branchDiffs.values());
+    clone.branchDiffs = Array.from(sbom.branchDiffs.values());
   }
   return clone;
 }
 
 // Convert array representations back into Maps after JSON.parse
-function reviveAfterRead(obj: any): any {
-  if (obj && obj.branchDiffs && Array.isArray(obj.branchDiffs)) {
-    const map = new Map<string, any>();
-    for (const diff of obj.branchDiffs) {
-      if (diff && typeof diff.head === 'string') {
-        map.set(diff.head, diff);
+function reviveAfterRead(value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  if (Array.isArray(value.branchDiffs)) {
+    const map = new Map<string, BranchDependencyDiff>();
+    for (const diff of value.branchDiffs) {
+      if (isRecord(diff) && typeof diff.head === "string") {
+        map.set(diff.head, diff as unknown as BranchDependencyDiff);
       }
     }
-    obj.branchDiffs = map;
+    value.branchDiffs = map;
   }
-  return obj;
+  return value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
 }

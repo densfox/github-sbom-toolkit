@@ -7,6 +7,11 @@ Added:
 - SBOM collection can now exclude archived repositories before queuing fetches via `--exclude-archived`.
 - Previously cached SBOMs for archived repositories are retained.
 
+Fixed:
+
+- Failed or invalid SBOM refreshes no longer replace the last successful cached SBOM.
+- Cache updates are written atomically, write failures are reported, and repository paths are handled case-insensitively.
+
 ## [2025-12-09] – 0.2.0 - Branch scanning and dependency submission
 
 Added:
