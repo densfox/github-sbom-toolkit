@@ -18,6 +18,7 @@ export interface CollectorOptions {
   ghes?: boolean; // Is this a GHES instance?
   concurrency?: number; // parallel repo SBOM fetches
   includePrivate?: boolean;
+  excludeArchived?: boolean; // skip archived repositories before SBOM collection
   delayMsBetweenRepos?: number;
   lightDelayMs?: number; // delay for lightweight (non-SBOM) requests
   sbomPollIntervalMs?: number; // initial delay between asynchronous SBOM status checks
@@ -49,6 +50,14 @@ interface ParsedQuery {
   type?: string;
   name?: string;
   versionConstraint?: string;
+}
+
+interface RepoMeta {
+  name: string;
+  pushed_at?: string;
+  updated_at?: string;
+  default_branch?: string;
+  archived?: boolean;
 }
 
 export class SbomCollector {
@@ -86,6 +95,7 @@ export class SbomCollector {
       baseUrl: o.baseUrl,
       concurrency: o.concurrency ?? 5,
       includePrivate: o.includePrivate ?? true,
+      excludeArchived: o.excludeArchived ?? false,
       delayMsBetweenRepos: o.delayMsBetweenRepos ?? 5000,
       lightDelayMs: o.lightDelayMs ?? 500,
       sbomPollIntervalMs: o.sbomPollIntervalMs ?? 1000,
@@ -186,21 +196,22 @@ export class SbomCollector {
     this.summary.orgs = orgs;
 
     // Pre-list all repos if showing progress bar so we know the total upfront
-    const orgRepoMap: Record<string, { name: string; pushed_at?: string; updated_at?: string; default_branch?: string }[]> = {};
+    const orgRepoMap: Record<string, RepoMeta[]> = {};
     let totalRepos = 0;
 
     if (!this.opts.repo) {
       for (const org of orgs) {
         if (!this.opts.quiet) process.stderr.write(chalk.blue(`Listing repositories for org ${org}`) + "\n");
         if (this.opts.lightDelayMs) await new Promise(r => setTimeout(r, this.opts.lightDelayMs));
-        const repos = await this.listOrgRepos(org);
+        const repos = this.filterArchivedRepos(org, await this.listOrgRepos(org));
         orgRepoMap[org] = repos;
         totalRepos += repos.length;
       }
     } else {
-      totalRepos = 1;
       const [org, repoName] = this.opts.repo.split("/");
-      orgRepoMap[org] = [await this.getRepo(org, repoName)];
+      const repos = this.filterArchivedRepos(org, [await this.getRepo(org, repoName)]);
+      orgRepoMap[org] = repos;
+      totalRepos = repos.length;
     }
 
     this.summary.repositoryCount = totalRepos;
@@ -440,10 +451,17 @@ export class SbomCollector {
     }
   }
 
-  private async listOrgRepos(org: string): Promise<{ name: string; pushed_at?: string; updated_at?: string; default_branch?: string }[]> {
+  private filterArchivedRepos(org: string, repos: RepoMeta[]): RepoMeta[] {
+    if (!this.opts.excludeArchived) return repos;
+    for (const repo of repos) {
+      if (repo.archived) this.decisions[`${org}/${repo.name}`] = "Skipping archived repository";
+    }
+    return repos.filter(repo => !repo.archived);
+  }
+
+  private async listOrgRepos(org: string): Promise<RepoMeta[]> {
     if (!this.octokit) throw new Error("No Octokit instance");
 
-    interface RepoMeta { name: string; pushed_at?: string; updated_at?: string; default_branch?: string }
     const repos: RepoMeta[] = [];
     const per_page = 100;
     let page = 1;
@@ -454,9 +472,9 @@ export class SbomCollector {
 
         await new Promise(r => setTimeout(r, this.opts.lightDelayMs));
 
-        const items = resp.data as Array<{ name: string; pushed_at?: string; updated_at?: string; default_branch?: string }>;
+        const items = resp.data as RepoMeta[];
         for (const r of items) {
-          repos.push({ name: r.name, pushed_at: r.pushed_at, updated_at: r.updated_at, default_branch: r.default_branch });
+          repos.push({ name: r.name, pushed_at: r.pushed_at, updated_at: r.updated_at, default_branch: r.default_branch, archived: r.archived });
         }
         if (items.length < per_page) done = true; else page++;
       } catch (e) {
@@ -468,7 +486,7 @@ export class SbomCollector {
     return repos;
   }
 
-  private async getRepo(org: string, repo: string): Promise<{ name: string; pushed_at?: string; updated_at?: string; default_branch?: string }> {
+  private async getRepo(org: string, repo: string): Promise<RepoMeta> {
     if (!this.octokit) throw new Error("No Octokit instance");
 
     try {
@@ -476,7 +494,7 @@ export class SbomCollector {
 
       await new Promise(r => setTimeout(r, this.opts.lightDelayMs));
 
-      const data = resp.data as { name: string; pushed_at?: string; updated_at?: string; default_branch?: string };
+      const data = resp.data as RepoMeta;
       return data;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

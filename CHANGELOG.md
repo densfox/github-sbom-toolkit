@@ -1,5 +1,12 @@
 # Changelog
 
+## [2026-03-26] - 0.2.1 - Archived repository filtering
+
+Added:
+
+- SBOM collection can now exclude archived repositories before queuing fetches via `--exclude-archived`.
+- Previously cached SBOMs for archived repositories are retained.
+
 ## [2025-12-09] – 0.2.0 - Branch scanning and dependency submission
 
 Added:
