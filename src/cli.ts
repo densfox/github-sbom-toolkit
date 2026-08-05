@@ -22,6 +22,9 @@ async function main() {
     .option("concurrency", { type: "number", default: 5 })
     .option("sbom-delay", { type: "number", default: 3000, describe: "Delay (ms) between SBOM fetch requests" })
     .option("light-delay", { type: "number", default: 100, describe: "Delay (ms) between lightweight metadata requests (org/repo listing, commit head checks)" })
+    .option("sbom-poll-interval", { type: "number", default: 1000, describe: "Initial delay (ms) between asynchronous SBOM status checks" })
+    .option("sbom-poll-timeout", { type: "number", default: 120000, describe: "Maximum polling time (ms) for one repository" })
+    .option("sbom-overall-timeout", { type: "number", default: 1800000, describe: "Maximum asynchronous SBOM polling window (ms) for the collection" })
     .option("sbom-cache", { type: "string", describe: "Directory to read/write cached SBOM JSON files" })
     .option("purl", { type: "array", describe: "One or more PURL strings to search (supports suffix * wildcard after slash)" })
     .option("sync-sboms", { type: "boolean", default: false, describe: "Fetch SBOMs from GitHub (write to --sbom-cache if provided) instead of offline-only" })
@@ -130,6 +133,9 @@ async function main() {
     concurrency: argv.concurrency as number,
     delayMsBetweenRepos: argv["sbom-delay"] as number,
     lightDelayMs: argv["light-delay"] as number,
+    sbomPollIntervalMs: argv["sbom-poll-interval"] as number,
+    sbomPollTimeoutMs: argv["sbom-poll-timeout"] as number,
+    sbomOverallTimeoutMs: argv["sbom-overall-timeout"] as number,
     loadFromDir: argv["sbom-cache"] as string | undefined,
     syncSboms: argv.syncSboms as boolean,
     showProgressBar: argv.progress as boolean,

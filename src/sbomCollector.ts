@@ -20,6 +20,9 @@ export interface CollectorOptions {
   includePrivate?: boolean;
   delayMsBetweenRepos?: number;
   lightDelayMs?: number; // delay for lightweight (non-SBOM) requests
+  sbomPollIntervalMs?: number; // initial delay between asynchronous SBOM status checks
+  sbomPollTimeoutMs?: number; // maximum polling time for one repository
+  sbomOverallTimeoutMs?: number; // maximum polling window for the whole collection
   loadFromDir?: string; // optional pre-existing serialized SBOM directory
   syncSboms?: boolean; // if true, fetch SBOMs from GitHub (requires token)
   autoEnableDependencyGraph?: boolean; // attempt to enable Dependency Graph if disabled
@@ -55,6 +58,7 @@ export class SbomCollector {
   private summary: CollectionSummary;
   private baselineMap: Map<string, RepositorySbom> = new Map();
   private decisions: Record<string, string> = {}; // repo -> reason
+  private sbomOverallDeadline?: number;
 
   constructor(options: CollectorOptions) {
     if (!options.loadFromDir && !options.enterprise && !options.org && !options.repo) {
@@ -84,6 +88,9 @@ export class SbomCollector {
       includePrivate: o.includePrivate ?? true,
       delayMsBetweenRepos: o.delayMsBetweenRepos ?? 5000,
       lightDelayMs: o.lightDelayMs ?? 500,
+      sbomPollIntervalMs: o.sbomPollIntervalMs ?? 1000,
+      sbomPollTimeoutMs: o.sbomPollTimeoutMs ?? 120_000,
+      sbomOverallTimeoutMs: o.sbomOverallTimeoutMs ?? 1_800_000,
       loadFromDir: o.loadFromDir,
       syncSboms: o.syncSboms ?? false,
       autoEnableDependencyGraph: o.autoEnableDependencyGraph ?? true,
@@ -197,6 +204,7 @@ export class SbomCollector {
     }
 
     this.summary.repositoryCount = totalRepos;
+    this.sbomOverallDeadline = this.opts.sbomOverallTimeoutMs > 0 ? Date.now() + this.opts.sbomOverallTimeoutMs : undefined;
 
     let processed = 0;
     let lastRender = 0;
@@ -481,20 +489,22 @@ export class SbomCollector {
 
     const fullName = `${org}/${repo}`;
     try {
-      const resp = await this.octokit.request("GET /repos/{owner}/{repo}/dependency-graph/sbom", { owner: org, repo, headers: { Accept: "application/vnd.github+json" } });
-      const sbomWrapper = resp.data as { sbom?: Sbom };
-      const packages: SbomPackage[] = sbomWrapper?.sbom?.packages ?? [];
+      const response = this.opts.ghes
+        ? await this.fetchSbomSynchronously(org, repo)
+        : await this.fetchSbomAsynchronously(org, repo);
+      const sbomWrapper = this.normalizeSbomPayload(response.data);
+      const packages: SbomPackage[] = sbomWrapper.sbom.packages ?? [];
       return {
         repo: fullName,
         org,
         enterprise: this.opts.enterprise,
         retrievedAt: new Date().toISOString(),
-        sbom: sbomWrapper?.sbom,
+        sbom: sbomWrapper.sbom,
         packages,
         repoPushedAt: repoMeta?.pushed_at,
         repoUpdatedAt: repoMeta?.updated_at,
         defaultBranch: repoMeta?.default_branch,
-        etag: (resp.headers as Record<string, string | undefined>)["etag"]
+        etag: this.headerValue(response.headers, "etag")
       };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -510,6 +520,126 @@ export class SbomCollector {
         defaultBranch: repoMeta?.default_branch
       };
     }
+  }
+
+  private async fetchSbomSynchronously(org: string, repo: string) {
+    return await this.octokit!.request("GET /repos/{owner}/{repo}/dependency-graph/sbom", {
+      owner: org,
+      repo,
+      headers: { Accept: "application/vnd.github+json" }
+    });
+  }
+
+  private async fetchSbomAsynchronously(org: string, repo: string): Promise<{ data: unknown; headers: Record<string, string | number | undefined> }> {
+    const headers = {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2026-03-10"
+    };
+    const generation = await this.octokit!.request("GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report", {
+      owner: org,
+      repo,
+      headers
+    });
+    const sbomUrl = (generation.data as { sbom_url?: string })?.sbom_url;
+    const sbomUuid = this.parseSbomUuid(sbomUrl);
+    const perRepoDeadline = this.opts.sbomPollTimeoutMs > 0 ? Date.now() + this.opts.sbomPollTimeoutMs : undefined;
+    let attempt = 0;
+
+    while (true) {
+      this.assertPollingDeadline(perRepoDeadline);
+      const response = await this.octokit!.request("GET /repos/{owner}/{repo}/dependency-graph/sbom/fetch-report/{sbom_uuid}", {
+        owner: org,
+        repo,
+        sbom_uuid: sbomUuid,
+        headers
+      });
+
+      if (response.status === 202) {
+        const delay = this.pollDelayMs(response.headers, attempt++);
+        this.assertPollingDeadline(perRepoDeadline, delay);
+        if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+        continue;
+      }
+
+      if (response.status === 302) {
+        const location = this.headerValue(response.headers, "location");
+        if (!location) throw new Error("Completed SBOM report did not include a download location");
+        return await this.downloadSbom(location, perRepoDeadline);
+      }
+
+      if (response.status === 200) {
+        return {
+          data: response.data,
+          headers: response.headers as Record<string, string | number | undefined>
+        };
+      }
+
+      throw new Error(`Unexpected SBOM report status ${response.status}`);
+    }
+  }
+
+  private parseSbomUuid(sbomUrl: string | undefined): string {
+    if (!sbomUrl) throw new Error("SBOM generation response did not include sbom_url");
+    let parsed: URL;
+    try {
+      parsed = new URL(sbomUrl);
+    } catch {
+      throw new Error("SBOM generation response included an invalid sbom_url");
+    }
+    const match = parsed.pathname.match(/\/dependency-graph\/sbom\/fetch-report\/([^/]+)$/);
+    if (!match?.[1]) throw new Error("SBOM generation response included an invalid report URL");
+    return decodeURIComponent(match[1]);
+  }
+
+  private pollDelayMs(headers: unknown, attempt: number): number {
+    const retryAfter = this.headerValue(headers, "retry-after");
+    if (retryAfter) {
+      const seconds = Number(retryAfter);
+      if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+      const retryDate = Date.parse(retryAfter);
+      if (Number.isFinite(retryDate)) return Math.max(0, retryDate - Date.now());
+    }
+
+    const remaining = Number(this.headerValue(headers, "x-ratelimit-remaining"));
+    const reset = Number(this.headerValue(headers, "x-ratelimit-reset"));
+    if (remaining === 0 && Number.isFinite(reset)) return Math.max(0, reset * 1000 - Date.now());
+
+    const base = Math.max(0, this.opts.sbomPollIntervalMs);
+    return Math.min(base * (2 ** Math.min(attempt, 4)), 15_000);
+  }
+
+  private assertPollingDeadline(perRepoDeadline?: number, pendingDelay = 0) {
+    const effectiveDeadline = Math.min(perRepoDeadline ?? Infinity, this.sbomOverallDeadline ?? Infinity);
+    if (Date.now() + pendingDelay >= effectiveDeadline) {
+      throw new Error("SBOM report polling timed out");
+    }
+  }
+
+  private async downloadSbom(location: string, perRepoDeadline?: number): Promise<{ data: unknown; headers: Record<string, string | number | undefined> }> {
+    const url = new URL(location);
+    if (url.protocol !== "https:") throw new Error("SBOM download URL must use HTTPS");
+    const effectiveDeadline = Math.min(perRepoDeadline ?? Infinity, this.sbomOverallDeadline ?? Infinity);
+    const timeout = Number.isFinite(effectiveDeadline) ? Math.max(1, effectiveDeadline - Date.now()) : 30_000;
+    const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(timeout) });
+    if (!response.ok) throw new Error(`SBOM download failed with status ${response.status}`);
+    return {
+      data: await response.json(),
+      headers: Object.fromEntries(response.headers.entries())
+    };
+  }
+
+  private normalizeSbomPayload(data: unknown): { sbom: Sbom & { packages: SbomPackage[] } } {
+    const payload = data as { sbom?: Sbom; spdxVersion?: unknown; packages?: unknown } | undefined;
+    const sbom = payload?.sbom ?? (payload?.spdxVersion ? payload as Sbom : undefined);
+    if (!sbom || typeof sbom.spdxVersion !== "string" || !Array.isArray(sbom.packages)) {
+      throw new Error("Downloaded SBOM is not a valid SPDX JSON document");
+    }
+    return { sbom: sbom as Sbom & { packages: SbomPackage[] } };
+  }
+
+  private headerValue(headers: unknown, name: string): string | undefined {
+    const value = (headers as Record<string, string | number | undefined> | undefined)?.[name];
+    return value === undefined ? undefined : String(value);
   }
 
   private async listBranches(org: string, repo: string): Promise<{ name: string; protected?: boolean; commit?: { sha?: string } }[]> {

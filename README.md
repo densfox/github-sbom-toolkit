@@ -393,6 +393,9 @@ Then type one PURL query per line. Entering a blank line or using Ctrl+C on a bl
 | `--concurrency <n>` | Parallel SBOM fetches (default 5) |
 | `--sbom-delay <ms>` | Delay between SBOM fetch requests (default 3000) |
 | `--light-delay <ms>` | Delay between lightweight metadata requests (default 100) |
+| `--sbom-poll-interval <ms>` | Initial delay between asynchronous SBOM status checks (default 1000) |
+| `--sbom-poll-timeout <ms>` | Maximum polling time per repository (default 120000) |
+| `--sbom-overall-timeout <ms>` | Maximum asynchronous polling window for the collection (default 1800000) |
 | `--sbom-cache <dir>` | Directory to read/write per‑repo SBOM JSON; required for SBOM syncing and offline use |
 | `--sync-sboms` | Perform API calls to collect SBOMs; without it the CLI runs offline using `--sbom-cache` |
 | `--progress` | Show a progress bar during SBOM collection |
