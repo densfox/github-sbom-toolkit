@@ -88,8 +88,31 @@ export interface CollectionSummary {
   successCount: number;
   failedCount: number;
   skippedCount: number; // Incremental skips (reused baseline)
+  archivedSkippedCount: number;
+  failures: CollectionFailure[];
   startedAt: string;
   finishedAt?: string;
+}
+
+export type CollectionFailureCategory =
+  | "authentication"
+  | "authorization"
+  | "saml_required"
+  | "dependency_graph_unavailable"
+  | "rate_limited"
+  | "timeout"
+  | "invalid_response"
+  | "cache_write"
+  | "network"
+  | "github_api"
+  | "unknown";
+
+export interface CollectionFailure {
+  repository: string;
+  category: CollectionFailureCategory;
+  httpStatus?: number;
+  retryCount: number;
+  timedOut: boolean;
 }
 
 export interface SearchResultEntry {

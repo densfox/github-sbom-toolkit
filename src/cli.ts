@@ -8,6 +8,7 @@ import readline from "readline";
 import { CollectionSummary, RepositorySbom } from "./types.js";
 import { MalwareAdvisorySync } from "./malwareAdvisories.js";
 import { MalwareMatch } from "./malwareMatcher.js";
+import { writeCollectionSummary } from "./collectionSummary.js";
 import fs from "fs";
 
 async function main() {
@@ -27,6 +28,7 @@ async function main() {
     .option("sbom-poll-timeout", { type: "number", default: 120000, describe: "Maximum polling time (ms) for one repository" })
     .option("sbom-overall-timeout", { type: "number", default: 1800000, describe: "Maximum asynchronous SBOM polling window (ms) for the collection" })
     .option("sbom-cache", { type: "string", describe: "Directory to read/write cached SBOM JSON files" })
+    .option("summary-file", { type: "string", describe: "Write a machine-readable SBOM collection summary to this JSON file" })
     .option("purl", { type: "array", describe: "One or more PURL strings to search (supports suffix * wildcard after slash)" })
     .option("sync-sboms", { type: "boolean", default: false, describe: "Fetch SBOMs from GitHub (write to --sbom-cache if provided) instead of offline-only" })
     .option("progress", { type: "boolean", default: false, describe: "Show a progress bar while fetching SBOMs" })
@@ -67,6 +69,7 @@ async function main() {
         if (args.repo && !(args.repo as string).includes("/")) throw new Error("--repo must be in the format owner/repo");
         if (syncing && !args.sbomCache) throw new Error("--sync-sboms requires --sbom-cache to write updated SBOMs to disk");
       } else {
+        if (args.summaryFile) throw new Error("--summary-file requires --sync-sboms");
         const malwareOnly = !!args["sync-malware"] && !args.sbomCache && !args.purl && !args["purl-file"] && !args["match-malware"] && !args.uploadSarif && !args.interactive;
         if (!malwareOnly && !args.sbomCache) throw new Error("Offline mode requires --sbom-cache unless running --sync-malware by itself");
       }
@@ -157,9 +160,13 @@ async function main() {
 
   if (collector && (argv.sbomCache || argv.syncSboms)) {
     if (!quiet) process.stderr.write(chalk.cyan(offline ? "Loading SBOMs from cache..." : "Collecting SBOMs from cache & GitHub...") + "\n");
-    sboms = await collector.collect();
-    summary = collector.getSummary();
-    if (!quiet) process.stderr.write(chalk.green(`Done. Success: ${summary.successCount} / ${summary.repositoryCount}. Failed: ${summary.failedCount}. Cached: ${summary.skippedCount}`) + "\n");
+    try {
+      sboms = await collector.collect();
+    } finally {
+      summary = collector.getSummary();
+      if (argv.summaryFile) writeCollectionSummary(argv.summaryFile as string, summary);
+    }
+    if (!quiet) process.stderr.write(chalk.green(`Done. Success: ${summary.successCount} / ${summary.repositoryCount}. Failed: ${summary.failedCount}. Cached: ${summary.skippedCount}. Archived: ${summary.archivedSkippedCount}`) + "\n");
   }
 
   const mas = new MalwareAdvisorySync({

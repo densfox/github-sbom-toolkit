@@ -44,6 +44,12 @@ Collect SBOMs for all repositories in an organization (writes JSON files into `s
 npm run start -- --sync-sboms --org my-org --sbom-cache sboms --purl pkg:npm/lodash@4.17.21
 ```
 
+Write a machine-readable collection report, including sanitized failures:
+
+```bash
+npm run start -- --sync-sboms --org my-org --sbom-cache sboms --summary-file results/my-org.json --quiet
+```
+
 Search multiple PURLs (exact, wildcard, and a semver range). The `pkg:` prefix is optional; it will be auto-added:
 
 ```bash
@@ -398,6 +404,7 @@ Then type one PURL query per line. Entering a blank line or using Ctrl+C on a bl
 | `--sbom-poll-timeout <ms>` | Maximum polling time per repository (default 120000) |
 | `--sbom-overall-timeout <ms>` | Maximum asynchronous polling window for the collection (default 1800000) |
 | `--sbom-cache <dir>` | Directory to read/write per‑repo SBOM JSON; required for SBOM syncing and offline use |
+| `--summary-file <path>` | Write versioned collection counts and sanitized repository failures as JSON; requires `--sync-sboms` |
 | `--sync-sboms` | Perform API calls to collect SBOMs; without it the CLI runs offline using `--sbom-cache` |
 | `--progress` | Show a progress bar during SBOM collection |
 | `--suppress-secondary-rate-limit-logs` | Suppress secondary rate limit warning logs (useful with `--progress`) |

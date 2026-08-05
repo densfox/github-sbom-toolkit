@@ -1,5 +1,5 @@
 import { createOctokit } from "./octokit.js";
-import type { RepositorySbom, CollectionSummary, SbomPackage, Sbom, BranchDependencyDiff, DependencyReviewPackageChange } from "./types.js";
+import type { RepositorySbom, CollectionSummary, CollectionFailure, CollectionFailureCategory, SbomPackage, Sbom, BranchDependencyDiff, DependencyReviewPackageChange } from "./types.js";
 import * as semver from "semver";
 import { readAll, resolveCacheScope, writeOne } from "./serialization.js";
 import { submitSnapshotIfPossible } from "./componentSubmission.js";
@@ -58,6 +58,14 @@ interface RepoMeta {
   updated_at?: string;
   default_branch?: string;
   archived?: boolean;
+}
+
+interface RequestFailureMetadata {
+  status?: number;
+  retryCount?: number;
+  timedOut?: boolean;
+  samlRequired?: boolean;
+  rateLimited?: boolean;
 }
 
 export class SbomCollector {
@@ -144,6 +152,8 @@ export class SbomCollector {
       successCount: 0,
       failedCount: 0,
       skippedCount: 0,
+      archivedSkippedCount: 0,
+      failures: [],
       startedAt: new Date().toISOString()
     };
   }
@@ -194,6 +204,11 @@ export class SbomCollector {
 
     const orgs = this.opts.org ? [this.opts.org] : this.opts.enterprise ? await this.listEnterpriseOrgs(this.opts.enterprise, this.opts.ghes) : [this.opts.repo.split("/")[0]];
     this.summary.orgs = orgs;
+    this.summary.successCount = 0;
+    this.summary.failedCount = 0;
+    this.summary.skippedCount = 0;
+    this.summary.archivedSkippedCount = 0;
+    this.summary.failures = [];
 
     // Pre-list all repos if showing progress bar so we know the total upfront
     const orgRepoMap: Record<string, RepoMeta[]> = {};
@@ -215,9 +230,6 @@ export class SbomCollector {
     }
 
     this.summary.repositoryCount = totalRepos;
-    this.summary.successCount = 0;
-    this.summary.failedCount = 0;
-    this.summary.skippedCount = 0;
     this.sbomOverallDeadline = this.opts.sbomOverallTimeoutMs > 0 ? Date.now() + this.opts.sbomOverallTimeoutMs : undefined;
 
     let processed = 0;
@@ -395,6 +407,7 @@ export class SbomCollector {
             cacheWriteFailed = true;
             const message = `Failed to write SBOM cache for ${fullName}: ${(error as Error).message}`;
             this.decisions[fullName] = message;
+            this.recordFailure(fullName, error, "cache_write");
             console.error(chalk.red(message));
           }
         }
@@ -473,7 +486,10 @@ export class SbomCollector {
   private filterArchivedRepos(org: string, repos: RepoMeta[]): RepoMeta[] {
     if (!this.opts.excludeArchived) return repos;
     for (const repo of repos) {
-      if (repo.archived) this.decisions[`${org}/${repo.name}`] = "Skipping archived repository";
+      if (repo.archived) {
+        this.summary.archivedSkippedCount++;
+        this.decisions[`${org}/${repo.name}`] = "Skipping archived repository";
+      }
     }
     return repos.filter(repo => !repo.archived);
   }
@@ -544,7 +560,8 @@ export class SbomCollector {
         etag: this.headerValue(response.headers, "etag")
       };
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const failure = this.recordFailure(fullName, e);
+      const msg = this.sanitizedFailureMessage(failure.category, failure.httpStatus);
       return {
         repo: fullName,
         org,
@@ -583,17 +600,22 @@ export class SbomCollector {
     let attempt = 0;
 
     while (true) {
-      this.assertPollingDeadline(perRepoDeadline);
-      const response = await this.octokit!.request("GET /repos/{owner}/{repo}/dependency-graph/sbom/fetch-report/{sbom_uuid}", {
-        owner: org,
-        repo,
-        sbom_uuid: sbomUuid,
-        headers
-      });
+      this.assertPollingDeadline(perRepoDeadline, 0, attempt);
+      let response;
+      try {
+        response = await this.octokit!.request("GET /repos/{owner}/{repo}/dependency-graph/sbom/fetch-report/{sbom_uuid}", {
+          owner: org,
+          repo,
+          sbom_uuid: sbomUuid,
+          headers
+        });
+      } catch (error) {
+        throw this.withRequestMetadata(error, attempt);
+      }
 
       if (response.status === 202) {
         const delay = this.pollDelayMs(response.headers, attempt++);
-        this.assertPollingDeadline(perRepoDeadline, delay);
+        this.assertPollingDeadline(perRepoDeadline, delay, attempt);
         if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
         continue;
       }
@@ -601,7 +623,7 @@ export class SbomCollector {
       if (response.status === 302) {
         const location = this.headerValue(response.headers, "location");
         if (!location) throw new Error("Completed SBOM report did not include a download location");
-        return await this.downloadSbom(location, perRepoDeadline);
+        return await this.downloadSbom(location, perRepoDeadline, attempt);
       }
 
       if (response.status === 200) {
@@ -611,7 +633,7 @@ export class SbomCollector {
         };
       }
 
-      throw new Error(`Unexpected SBOM report status ${response.status}`);
+      throw this.requestFailure(`Unexpected SBOM report status ${response.status}`, response.status, attempt);
     }
   }
 
@@ -645,24 +667,98 @@ export class SbomCollector {
     return Math.min(base * (2 ** Math.min(attempt, 4)), 15_000);
   }
 
-  private assertPollingDeadline(perRepoDeadline?: number, pendingDelay = 0) {
+  private assertPollingDeadline(perRepoDeadline?: number, pendingDelay = 0, retryCount = 0) {
     const effectiveDeadline = Math.min(perRepoDeadline ?? Infinity, this.sbomOverallDeadline ?? Infinity);
     if (Date.now() + pendingDelay >= effectiveDeadline) {
-      throw new Error("SBOM report polling timed out");
+      throw this.requestFailure("SBOM report polling timed out", undefined, retryCount, true);
     }
   }
 
-  private async downloadSbom(location: string, perRepoDeadline?: number): Promise<{ data: unknown; headers: Record<string, string | number | undefined> }> {
+  private async downloadSbom(location: string, perRepoDeadline?: number, retryCount = 0): Promise<{ data: unknown; headers: Record<string, string | number | undefined> }> {
     const url = new URL(location);
     if (url.protocol !== "https:") throw new Error("SBOM download URL must use HTTPS");
     const effectiveDeadline = Math.min(perRepoDeadline ?? Infinity, this.sbomOverallDeadline ?? Infinity);
     const timeout = Number.isFinite(effectiveDeadline) ? Math.max(1, effectiveDeadline - Date.now()) : 30_000;
-    const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(timeout) });
-    if (!response.ok) throw new Error(`SBOM download failed with status ${response.status}`);
-    return {
-      data: await response.json(),
-      headers: Object.fromEntries(response.headers.entries())
+    try {
+      const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(timeout) });
+      if (!response.ok) throw this.requestFailure(`SBOM download failed with status ${response.status}`, response.status, retryCount);
+      return {
+        data: await response.json(),
+        headers: Object.fromEntries(response.headers.entries())
+      };
+    } catch (error) {
+      throw this.withRequestMetadata(error, retryCount);
+    }
+  }
+
+  private requestFailure(message: string, status?: number, retryCount = 0, timedOut = false, samlRequired = false, rateLimited = false): Error & RequestFailureMetadata {
+    return Object.assign(new Error(message), { status, retryCount, timedOut, samlRequired, rateLimited });
+  }
+
+  private withRequestMetadata(error: unknown, retryCount: number): Error & RequestFailureMetadata {
+    const source = error as RequestFailureMetadata & { message?: string; name?: string };
+    const timedOut = source.timedOut === true || source.name === "TimeoutError" || source.name === "AbortError";
+    return this.requestFailure(
+      source.message ?? "GitHub request failed",
+      source.status,
+      source.retryCount ?? retryCount,
+      timedOut,
+      source.samlRequired === true || this.responseHeaderIncludes(error, "x-github-sso", "required"),
+      source.rateLimited === true || this.responseHeaderEquals(error, "x-ratelimit-remaining", "0")
+    );
+  }
+
+  private recordFailure(repository: string, error: unknown, categoryOverride?: CollectionFailureCategory): CollectionFailure {
+    const metadata = error as RequestFailureMetadata & { message?: string; name?: string; code?: string };
+    const message = (metadata.message ?? "").toLowerCase();
+    const httpStatus = typeof metadata.status === "number" ? metadata.status : undefined;
+    const timedOut = metadata.timedOut === true || metadata.name === "TimeoutError" || metadata.name === "AbortError" || message.includes("timed out");
+    const failure: CollectionFailure = {
+      repository,
+      category: categoryOverride ?? this.failureCategory(
+        httpStatus,
+        timedOut,
+        message,
+        metadata.code,
+        metadata.samlRequired === true || this.responseHeaderIncludes(error, "x-github-sso", "required"),
+        metadata.rateLimited === true || this.responseHeaderEquals(error, "x-ratelimit-remaining", "0")
+      ),
+      httpStatus,
+      retryCount: typeof metadata.retryCount === "number" ? metadata.retryCount : 0,
+      timedOut
     };
+    this.summary.failures.push(failure);
+    return failure;
+  }
+
+  private failureCategory(status: number | undefined, timedOut: boolean, message: string, code: string | undefined, samlRequired: boolean, rateLimited: boolean): CollectionFailureCategory {
+    if (timedOut) return "timeout";
+    if (status === 401) return "authentication";
+    if (status === 403 && (samlRequired || message.includes("saml") || message.includes("sso"))) return "saml_required";
+    if ((status === 403 && (rateLimited || message.includes("rate limit"))) || status === 429) return "rate_limited";
+    if (status === 403) return "authorization";
+    if (status === 404) return "dependency_graph_unavailable";
+    if (status !== undefined && status >= 500) return "github_api";
+    if (message.includes("spdx") || message.includes("sbom generation response") || message.includes("report url") ||
+        message.includes("download url") || message.includes("download location") || message.includes("invalid url")) return "invalid_response";
+    if (code || message.includes("fetch failed") || message.includes("network")) return "network";
+    return "unknown";
+  }
+
+  private responseHeaderIncludes(error: unknown, headerName: string, expected: string): boolean {
+    const response = (error as { response?: { headers?: Record<string, string | number | undefined> } })?.response;
+    const value = response?.headers?.[headerName];
+    return value !== undefined && String(value).toLowerCase().includes(expected.toLowerCase());
+  }
+
+  private responseHeaderEquals(error: unknown, headerName: string, expected: string): boolean {
+    const response = (error as { response?: { headers?: Record<string, string | number | undefined> } })?.response;
+    const value = response?.headers?.[headerName];
+    return value !== undefined && String(value).trim().toLowerCase() === expected.toLowerCase();
+  }
+
+  private sanitizedFailureMessage(category: CollectionFailureCategory, status?: number): string {
+    return `SBOM collection failed (${category}${status === undefined ? "" : `, HTTP ${status}`})`;
   }
 
   private normalizeSbomPayload(data: unknown): { sbom: Sbom & { packages: SbomPackage[] } } {

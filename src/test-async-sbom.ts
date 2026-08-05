@@ -111,9 +111,14 @@ async function testPollingTimeout() {
     }
   };
 
-  const results = await collectorWith(mock, { pollTimeout: 1 }).collect();
-  if (!results[0]?.error?.includes("polling timed out")) {
+  const collector = collectorWith(mock, { pollTimeout: 1 });
+  const results = await collector.collect();
+  if (!results[0]?.error?.includes("timeout")) {
     throw new Error(`Expected polling timeout error, got: ${results[0]?.error}`);
+  }
+  const failure = collector.getSummary().failures[0];
+  if (failure?.category !== "timeout" || !failure.timedOut || failure.retryCount !== 1) {
+    throw new Error(`Expected structured polling timeout metadata, got: ${JSON.stringify(failure)}`);
   }
 }
 

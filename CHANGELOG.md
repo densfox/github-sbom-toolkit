@@ -6,6 +6,7 @@ Added:
 
 - SBOM collection can now exclude archived repositories before queuing fetches via `--exclude-archived`.
 - Previously cached SBOMs for archived repositories are retained.
+- `--summary-file` writes versioned collection counts and sanitized per-repository failure metadata.
 
 Fixed:
 
