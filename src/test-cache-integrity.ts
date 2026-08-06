@@ -115,6 +115,46 @@ function testAtomicWriteFailurePreservesFile() {
   }
 }
 
+function testAtomicWritePreservesPermissions() {
+  if (process.platform === "win32") return;
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "sbom-mode-test-"));
+  try {
+    writeOne(validSbom("example-org/demo-repo", "1.0.0"), { outDir: cacheDir });
+    const filePath = path.join(cacheDir, "example-org", "demo-repo", "sbom.json");
+    fs.chmodSync(filePath, 0o600);
+
+    writeOne(validSbom("example-org/demo-repo", "2.0.0"), { outDir: cacheDir });
+    if ((fs.statSync(filePath).mode & 0o777) !== 0o600) {
+      throw new Error("Atomic cache replacement did not preserve file permissions");
+    }
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+}
+
+function testInvalidRetrievedAtIsIgnored() {
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "sbom-date-test-"));
+  try {
+    const invalidDir = path.join(cacheDir, "first");
+    const validDir = path.join(cacheDir, "second");
+    fs.mkdirSync(invalidDir);
+    fs.mkdirSync(validDir);
+    fs.writeFileSync(path.join(invalidDir, "sbom.json"), JSON.stringify(
+      validSbom("example-org/demo-repo", "1.0.0", "not-a-date")
+    ));
+    fs.writeFileSync(path.join(validDir, "sbom.json"), JSON.stringify(
+      validSbom("example-org/demo-repo", "2.0.0", "2026-02-01T00:00:00Z")
+    ));
+
+    const loaded = readAll(cacheDir);
+    if (loaded.length !== 1 || loaded[0].packages[0]?.version !== "2.0.0") {
+      throw new Error("Invalid retrievedAt value prevented selection of a valid cache entry");
+    }
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+}
+
 function testCaseVariantsUseOnePath() {
   const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "sbom-case-test-"));
   try {
@@ -162,6 +202,8 @@ async function main() {
   await testFailedRefreshPreservesBaseline();
   await testNewRepositoryFailureDoesNotCreateCache();
   testAtomicWriteFailurePreservesFile();
+  testAtomicWritePreservesPermissions();
+  testInvalidRetrievedAtIsIgnored();
   testCaseVariantsUseOnePath();
   await testCacheWriteFailureIsReported();
   process.stdout.write("Cache integrity tests passed.\n");

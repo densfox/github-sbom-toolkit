@@ -8,6 +8,9 @@ import { submitSnapshotIfPossible } from "./componentSubmission.js";
 // @ts-ignore
 import pLimit from "p-limit";
 import chalk from "chalk";
+import crossFetch from "cross-fetch";
+import fs from "fs";
+import https from "https";
 
 export interface CollectorOptions {
   token: string | undefined; // GitHub token with repo + security_events scope
@@ -68,6 +71,9 @@ interface RequestFailureMetadata {
   rateLimited?: boolean;
 }
 
+type DownloadRequestInit = RequestInit & { agent?: https.Agent };
+type DownloadFetch = (input: string | URL, init?: DownloadRequestInit) => Promise<Response>;
+
 export class SbomCollector {
   private octokit: ReturnType<typeof createOctokit> | undefined; // explicit type
   private opts: Required<CollectorOptions>;
@@ -76,6 +82,8 @@ export class SbomCollector {
   private baselineMap: Map<string, RepositorySbom> = new Map();
   private decisions: Record<string, string> = {}; // repo -> reason
   private sbomOverallDeadline?: number;
+  private downloadFetch: DownloadFetch = crossFetch as unknown as DownloadFetch;
+  private downloadAgent?: https.Agent;
 
   constructor(options: CollectorOptions) {
     if (!options.loadFromDir && !options.enterprise && !options.org && !options.repo) {
@@ -156,6 +164,14 @@ export class SbomCollector {
       failures: [],
       startedAt: new Date().toISOString()
     };
+
+    if (this.opts.caBundlePath) {
+      try {
+        this.downloadAgent = new https.Agent({ ca: fs.readFileSync(this.opts.caBundlePath, "utf8") });
+      } catch (error) {
+        console.warn(`Failed to load CA bundle for SBOM downloads at ${this.opts.caBundlePath}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   getAllSboms(): RepositorySbom[] { return this.sboms; }
@@ -202,13 +218,29 @@ export class SbomCollector {
       process.stderr.write(chalk.blue(`Getting list of organizations for enterprise ${this.opts.enterprise}`) + "\n");
     }
 
-    const orgs = this.opts.org ? [this.opts.org] : this.opts.enterprise ? await this.listEnterpriseOrgs(this.opts.enterprise, this.opts.ghes) : [this.opts.repo.split("/")[0]];
-    this.summary.orgs = orgs;
     this.summary.successCount = 0;
     this.summary.failedCount = 0;
     this.summary.skippedCount = 0;
     this.summary.archivedSkippedCount = 0;
+    this.summary.repositoryCount = 0;
+    this.summary.orgs = [];
     this.summary.failures = [];
+    this.summary.startedAt = new Date().toISOString();
+    delete this.summary.finishedAt;
+
+    let orgs: string[];
+    if (this.opts.org) {
+      orgs = [this.opts.org];
+    } else if (this.opts.enterprise) {
+      try {
+        orgs = await this.listEnterpriseOrgs(this.opts.enterprise, this.opts.ghes);
+      } catch (error) {
+        this.failDiscovery(`${this.opts.enterprise}/*`, error, `Failed to list organizations for enterprise ${this.opts.enterprise}`);
+      }
+    } else {
+      orgs = [this.opts.repo.split("/")[0]];
+    }
+    this.summary.orgs = orgs;
 
     // Pre-list all repos if showing progress bar so we know the total upfront
     const orgRepoMap: Record<string, RepoMeta[]> = {};
@@ -222,11 +254,8 @@ export class SbomCollector {
         try {
           listedRepos = await this.listOrgRepos(org);
         } catch (error) {
-          const failure = this.recordFailure(`${org}/*`, error);
-          this.summary.failedCount++;
           this.summary.repositoryCount = totalRepos;
-          this.summary.finishedAt = new Date().toISOString();
-          throw new Error(`Failed to list repositories for org ${org}: ${this.sanitizedFailureMessage(failure.category, failure.httpStatus)}`);
+          this.failDiscovery(`${org}/*`, error, `Failed to list repositories for org ${org}`);
         }
         const repos = this.filterArchivedRepos(org, listedRepos);
         orgRepoMap[org] = repos;
@@ -234,7 +263,14 @@ export class SbomCollector {
       }
     } else {
       const [org, repoName] = this.opts.repo.split("/");
-      const repos = this.filterArchivedRepos(org, [await this.getRepo(org, repoName)]);
+      this.summary.repositoryCount = 1;
+      let repo: RepoMeta;
+      try {
+        repo = await this.getRepo(org, repoName);
+      } catch (error) {
+        this.failDiscovery(`${org}/${repoName}`, error, `Failed to get repository metadata for ${org}/${repoName}`);
+      }
+      const repos = this.filterArchivedRepos(org, [repo]);
       orgRepoMap[org] = repos;
       totalRepos = repos.length;
     }
@@ -491,8 +527,7 @@ export class SbomCollector {
       }
       return orgs;
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      throw new Error(`Failed to list orgs for enterprise ${enterprise}: ${msg}`);
+      throw this.withRequestMetadata(e, this.pluginRetryCount(e) ?? 0);
     }
   }
 
@@ -543,8 +578,7 @@ export class SbomCollector {
       const data = resp.data as RepoMeta;
       return data;
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      throw new Error(`Failed to get repo metadata for ${org}/${repo}: ${msg}`);
+      throw this.withRequestMetadata(e, this.pluginRetryCount(e) ?? 0);
     }
   }
 
@@ -600,15 +634,16 @@ export class SbomCollector {
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": "2026-03-10"
     };
-    this.assertPollingDeadline(undefined);
+    const perRepoDeadline = this.opts.sbomPollTimeoutMs > 0 ? Date.now() + this.opts.sbomPollTimeoutMs : undefined;
+    this.assertPollingDeadline(perRepoDeadline);
     const generation = await this.octokit!.request("GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report", {
       owner: org,
       repo,
-      headers
+      headers,
+      request: { signal: this.deadlineSignal(perRepoDeadline) }
     });
     const sbomUrl = (generation.data as { sbom_url?: string })?.sbom_url;
     const sbomUuid = this.parseSbomUuid(sbomUrl);
-    const perRepoDeadline = this.opts.sbomPollTimeoutMs > 0 ? Date.now() + this.opts.sbomPollTimeoutMs : undefined;
     let attempt = 0;
 
     while (true) {
@@ -619,7 +654,8 @@ export class SbomCollector {
           owner: org,
           repo,
           sbom_uuid: sbomUuid,
-          headers
+          headers,
+          request: { signal: this.deadlineSignal(perRepoDeadline) }
         });
       } catch (error) {
         throw this.withRequestMetadata(error, attempt);
@@ -686,18 +722,35 @@ export class SbomCollector {
     }
   }
 
-  private async downloadSbom(location: string, perRepoDeadline?: number, retryCount = 0): Promise<{ data: unknown; headers: Record<string, string | number | undefined> }> {
-    const url = new URL(location);
-    if (url.protocol !== "https:") throw new Error("SBOM download URL must use HTTPS");
+  private deadlineSignal(perRepoDeadline?: number): AbortSignal | undefined {
     const effectiveDeadline = Math.min(perRepoDeadline ?? Infinity, this.sbomOverallDeadline ?? Infinity);
-    const timeout = Number.isFinite(effectiveDeadline) ? Math.max(1, effectiveDeadline - Date.now()) : 30_000;
+    return Number.isFinite(effectiveDeadline) ? AbortSignal.timeout(Math.max(1, effectiveDeadline - Date.now())) : undefined;
+  }
+
+  private async downloadSbom(location: string, perRepoDeadline?: number, retryCount = 0): Promise<{ data: unknown; headers: Record<string, string | number | undefined> }> {
+    let url = new URL(location);
     try {
-      const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(timeout) });
-      if (!response.ok) throw this.requestFailure(`SBOM download failed with status ${response.status}`, response.status, retryCount);
-      return {
-        data: await response.json(),
-        headers: Object.fromEntries(response.headers.entries())
-      };
+      for (let redirects = 0; redirects <= 5; redirects++) {
+        if (url.protocol !== "https:") throw new Error("SBOM download URL must use HTTPS");
+        this.assertPollingDeadline(perRepoDeadline, 0, retryCount);
+        const response = await this.downloadFetch(url, {
+          redirect: "manual",
+          signal: this.deadlineSignal(perRepoDeadline) ?? AbortSignal.timeout(30_000),
+          agent: this.downloadAgent
+        });
+        if (response.status >= 300 && response.status < 400) {
+          const nextLocation = response.headers.get("location");
+          if (!nextLocation) throw new Error("SBOM download redirect did not include a location");
+          url = new URL(nextLocation, url);
+          continue;
+        }
+        if (!response.ok) throw this.requestFailure(`SBOM download failed with status ${response.status}`, response.status, retryCount);
+        return {
+          data: await response.json(),
+          headers: Object.fromEntries(response.headers.entries())
+        };
+      }
+      throw new Error("SBOM download exceeded the redirect limit");
     } catch (error) {
       throw this.withRequestMetadata(error, retryCount);
     }
@@ -741,6 +794,13 @@ export class SbomCollector {
     };
     this.summary.failures.push(failure);
     return failure;
+  }
+
+  private failDiscovery(scope: string, error: unknown, context: string): never {
+    const failure = this.recordFailure(scope, error);
+    this.summary.failedCount++;
+    this.summary.finishedAt = new Date().toISOString();
+    throw new Error(`${context}: ${this.sanitizedFailureMessage(failure.category, failure.httpStatus)}`);
   }
 
   private failureCategory(status: number | undefined, timedOut: boolean, message: string, code: string | undefined, samlRequired: boolean, rateLimited: boolean): CollectionFailureCategory {

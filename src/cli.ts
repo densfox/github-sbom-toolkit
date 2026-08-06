@@ -160,12 +160,22 @@ async function main() {
 
   if (collector && (argv.sbomCache || argv.syncSboms)) {
     if (!quiet) process.stderr.write(chalk.cyan(offline ? "Loading SBOMs from cache..." : "Collecting SBOMs from cache & GitHub...") + "\n");
+    let collectionError: unknown;
     try {
       sboms = await collector.collect();
-    } finally {
-      summary = collector.getSummary();
-      if (argv.summaryFile) writeCollectionSummary(argv.summaryFile as string, summary);
+    } catch (error) {
+      collectionError = error;
     }
+    summary = collector.getSummary();
+    if (argv.summaryFile) {
+      try {
+        writeCollectionSummary(argv.summaryFile as string, summary);
+      } catch (summaryError) {
+        if (!collectionError) throw summaryError;
+        console.error(chalk.red(`Failed to write collection summary: ${summaryError instanceof Error ? summaryError.message : String(summaryError)}`));
+      }
+    }
+    if (collectionError) throw collectionError;
     if (!quiet) process.stderr.write(chalk.green(`Done. Success: ${summary.successCount} / ${summary.repositoryCount}. Failed: ${summary.failedCount}. Cached: ${summary.skippedCount}. Archived: ${summary.archivedSkippedCount}`) + "\n");
   }
 

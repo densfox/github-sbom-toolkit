@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import { atomicWriteFile } from "./atomicWrite.js";
 import { BranchDependencyDiff, RepositorySbom } from "./types.js";
 
 export interface SerializeOptions {
@@ -66,17 +67,6 @@ function findCaseInsensitiveEntry(dir: string, expected: string, directoriesOnly
   return match?.name;
 }
 
-function atomicWriteFile(filePath: string, contents: string) {
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
-  try {
-    fs.writeFileSync(tempPath, contents, "utf8");
-    fs.renameSync(tempPath, filePath);
-  } catch (error) {
-    try { fs.unlinkSync(tempPath); } catch { /* temporary file may not exist */ }
-    throw error;
-  }
-}
-
 function assertCacheable(sbom: RepositorySbom) {
   if (sbom.error) throw new Error(`Refusing to cache failed SBOM for ${sbom.repo}`);
   if (!sbom.sbom || typeof sbom.sbom.spdxVersion !== "string" || !Array.isArray(sbom.sbom.packages) || !Array.isArray(sbom.packages)) {
@@ -108,7 +98,8 @@ export function readAll(dir: string, opts: ReadOptions = {}): RepositorySbom[] {
     try {
       const raw = fs.readFileSync(filePath, "utf8");
       const obj = reviveAfterRead(JSON.parse(raw) as unknown);
-      if (isRecord(obj) && typeof obj.repo === "string" && Array.isArray(obj.packages)) {
+      if (isRecord(obj) && typeof obj.repo === "string" && Array.isArray(obj.packages) &&
+          typeof obj.retrievedAt === "string" && Number.isFinite(Date.parse(obj.retrievedAt))) {
         const sbom = obj as unknown as RepositorySbom;
         const key = sbom.repo.toLowerCase();
         const existing = results.get(key);
