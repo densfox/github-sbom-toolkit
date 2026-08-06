@@ -12,10 +12,12 @@ Supports human-readable, JSON, CSV and SARIF output. SARIF alerts can be uploade
 ## 🚀 Features
 
 - Enumerate organizations in an Enterprise and repositories in each organization
-- Fetch SBOM per repository with concurrency + optional delay and retry/throttle handling
+- Fetch SBOMs asynchronously on GitHub.com with concurrency, bounded polling, and retry/throttle handling
+  - GitHub Enterprise Server uses the synchronous SBOM endpoint for compatibility
   - Optional progress bar while fetching SBOMs
   - Option to suppress secondary rate limit warnings, and full quiet mode to suppress informative messages
   - Adaptive backoff: each secondary rate limit hit increases the SBOM fetch delay by 10% to reduce future throttling
+- Optionally exclude archived repositories before scheduling SBOM generation
 - Optional branch scanning†: fetch SBOM diffs with Dependency Review for non-default branches and submit missing dependency snapshots if needed with Component Detection + Dependency Submission
 - Offline caching of SBOMs and security advisories with incremental updates
 - Matching:
@@ -42,6 +44,12 @@ Collect SBOMs for all repositories in an organization (writes JSON files into `s
 
 ```bash
 npm run start -- --sync-sboms --org my-org --sbom-cache sboms --purl pkg:npm/lodash@4.17.21
+```
+
+Exclude archived repositories from collection while retaining any previously cached SBOMs:
+
+```bash
+npm run start -- --sync-sboms --org my-org --sbom-cache sboms --exclude-archived
 ```
 
 Write a machine-readable collection report, including sanitized failures:
@@ -73,7 +81,7 @@ Flags:
 
 ```bash
 --branch-scan              # Fetch SBOMs for non-default branches
---branch-limit <n>          # Max number of non-default branches per repo (default 10)
+--branch-limit <n>          # Max number of non-default branches per repo (all when omitted)
 --diff-base <branch>        # Override base branch for diffs (default: repository default)
 ```
 
@@ -171,6 +179,12 @@ npm run start -- --sbom-cache sboms --purl-file queries.txt
 
 ### SBOM Caching Workflow
 
+On GitHub.com, each repository collection requests SBOM generation, polls the
+report URL until it is ready, and downloads the resulting SPDX document. Polling
+honors `Retry-After` and is bounded by the per-repository and overall timeout
+options. GitHub Enterprise Server uses the synchronous SBOM endpoint when
+`--ghes` is set.
+
 1. First collection (populates cache progressively as it runs):
 
 ```bash
@@ -182,6 +196,47 @@ npm run start -- --sync-sboms --org my-org --sbom-cache sboms
 ```bash
 npm run start -- --sbom-cache sboms --purl pkg:npm/react@18.2.0
 ```
+
+Successful refreshes replace cache files atomically. If GitHub returns an error
+or an invalid SPDX document, the last successful cached SBOM is retained. Cache
+replacement preserves existing file permissions, and repository cache paths are
+matched case-insensitively.
+
+When `--exclude-archived` is enabled, archived repositories are not sent to the
+SBOM API. Existing cache files for those repositories are not deleted.
+
+### Collection Summary
+
+`--summary-file` writes a versioned JSON report even when `--quiet` is enabled.
+It includes collection counts and sanitized failure metadata without raw API
+responses, tokens, or SAML authorization URLs:
+
+```json
+{
+  "schemaVersion": 1,
+  "orgs": ["my-org"],
+  "repositoryCount": 42,
+  "successCount": 38,
+  "failedCount": 2,
+  "skippedCount": 2,
+  "archivedSkippedCount": 3,
+  "failures": [
+    {
+      "repository": "my-org/example-repo",
+      "category": "dependency_graph_unavailable",
+      "httpStatus": 404,
+      "retryCount": 0,
+      "timedOut": false
+    }
+  ],
+  "startedAt": "2026-03-26T12:00:00.000Z",
+  "finishedAt": "2026-03-26T12:05:00.000Z"
+}
+```
+
+Failure categories include authentication, authorization, SAML, rate limiting,
+timeouts, unavailable dependency graphs, invalid responses, network/API errors,
+and cache write failures.
 
 ### Malware Advisory Sync & Matching
 
@@ -366,7 +421,7 @@ Notes:
 
 ### Self-signed / Internal Certificates
 
-If your GitHub Enterprise Server instance or a TLS-intercepting proxy uses a self‑signed or private CA certificate, supply a PEM bundle so REST (Octokit), GraphQL advisory sync, and SARIF uploads trust it:
+If your GitHub Enterprise Server instance or a TLS-intercepting proxy uses a self‑signed or private CA certificate, supply a PEM bundle so REST (Octokit), GraphQL advisory sync, redirected SBOM downloads, and SARIF uploads trust it:
 
 ```bash
 npm run start -- --sync-sboms --enterprise ent \
@@ -375,7 +430,10 @@ npm run start -- --sync-sboms --enterprise ent \
   --sbom-cache sboms --token $GITHUB_TOKEN
 ```
 
-The PEM file may contain multiple concatenated certs. If it cannot be read, a warning is emitted and the system default trust store is used.
+The PEM file may contain multiple concatenated certs. Redirected SBOM downloads
+validate that every redirect remains HTTPS and apply the configured CA bundle to
+each request. If the PEM file cannot be read, a warning is emitted and the
+system default trust store is used.
 
 ### Interactive mode
 
@@ -396,6 +454,7 @@ Then type one PURL query per line. Entering a blank line or using Ctrl+C on a bl
 | `--org <login>` | Single organization scope (mutually exclusive with `--enterprise`/`--repo` when syncing) |
 | `--repo <name>` | Single repository scope in the form `owner/name` (mutually exclusive with `--enterprise`/`--org` when syncing) |
 | `--base-url <url>` | GitHub Enterprise Server REST base URL (e.g. `https://ghe.example.com/api/v3`) |
+| `--ghes` | Use GitHub Enterprise Server compatibility behavior, including synchronous SBOM retrieval |
 | `--concurrency <n>` | Parallel SBOM fetches (default 5) |
 | `--exclude-archived` | Exclude archived repositories before SBOM collection; cached SBOM files are retained |
 | `--sbom-delay <ms>` | Delay between SBOM fetch requests (default 3000) |
@@ -409,7 +468,7 @@ Then type one PURL query per line. Entering a blank line or using Ctrl+C on a bl
 | `--progress` | Show a progress bar during SBOM collection |
 | `--suppress-secondary-rate-limit-logs` | Suppress secondary rate limit warning logs (useful with `--progress`) |
 | `--quiet` | Suppress non‑error output (progress bar and machine output still emitted) |
-| `--ca-bundle <path>` | PEM bundle with additional CA certs for REST/GraphQL/SARIF upload |
+| `--ca-bundle <path>` | PEM bundle with additional CA certs for REST, GraphQL, redirected SBOM downloads, and SARIF upload |
 | `--purl <purl>` | Add a PURL / semver range / wildcard query (repeatable) |
 | `--purl-file <file>` | File with one query per line (supports comments) |
 | `--json` | Emit search results as JSON (to stdout unless `--output-file` specified) |
@@ -426,44 +485,43 @@ Then type one PURL query per line. Entering a blank line or using Ctrl+C on a bl
 | `--sarif-dir <dir>` | Write SARIF 2.1.0 files per repository (for malware matches) |
 | `--upload-sarif` | Upload generated SARIF to Code Scanning (requires `--match-malware` and `--sarif-dir`) |
 | `--branch-scan` | Fetch SBOM diffs for non‑default branches (limited by `--branch-limit`) |
-| `--branch-limit <n>` | Limit number of non‑default branches scanned per repository (default 10) |
+| `--branch-limit <n>` | Limit non-default branches scanned per repository; all are scanned when omitted |
 | `--diff-base <branch>` | Override base branch for dependency review diffs (defaults to repository default branch) |
 | `--submit-on-missing-snapshot` | On diff 404, run Component Detection to submit a snapshot, then retry |
 | `--submit-languages <list>` | Limit snapshot submission to specific languages (comma‑separated) |
 | `--component-detection-bin <path>` | Path to local `component-detection` executable (skip download) |
+| `--force-submission` | Submit dependency snapshots before fetching branch diffs even when snapshots may already exist |
+| `--snapshot-ingestion-delay <ms>` | Wait after forced snapshot submission before dependency review (default 1500) |
+| `--retry-ingestion-delay <ms>` | Wait after submitting a missing snapshot before retrying dependency review (default 3000) |
 | `--debug` | Enable debug logging |
 
 ## Build & test
 
-## 🏗️ Build
+### 🏗️ Build
+
+Node.js 24 is used by CI and is the recommended runtime for development.
 
 ```bash
-npm install
+npm ci
 npm run build
 ```
 
-## 🧪 Test
+### 🧪 Test
 
-The repo ships with a minimal test fixture to validate end-to-end malware matching without making network calls.
-
-1. Build the project:
+The test suite covers fixture matching, branch searches, asynchronous and GHES
+SBOM API behavior, Octokit resilience, archived filtering, cache integrity, and
+collection summaries. The API tests use local mocks and do not require GitHub
+credentials.
 
 ```bash
-npm install
 npm run build
+npm test
 ```
 
-2. Run the test harness script:
+Run lint with the repository's current legacy ESLint configuration:
 
 ```bash
-node dist/test-fixture-match.js
-```
-
-You should see output similar to:
-
-```text
-Matches:
-chalk-org/chalk-repo => pkg:npm/chalk@5.6.1 matched advisory GHSA-test-chalk-561 range =5.6.1
+ESLINT_USE_FLAT_CONFIG=false npm run lint
 ```
 
 Alternatively, you can exercise the CLI purely offline using the fixtures (no token required):

@@ -1,18 +1,42 @@
 # Changelog
 
-## [2026-03-26] - 0.2.1 - Archived repository filtering
+## [2026-03-26] - 0.2.1 - Asynchronous SBOM collection and resilience
 
 Added:
 
+- GitHub.com SBOM collection now uses the asynchronous generation API, polls
+  until completion, and downloads the resulting SPDX report.
+- Per-repository and overall collection deadlines are configurable through
+  `--sbom-poll-timeout` and `--sbom-overall-timeout`.
 - SBOM collection can now exclude archived repositories before queuing fetches via `--exclude-archived`.
 - Previously cached SBOMs for archived repositories are retained.
 - `--summary-file` writes versioned collection counts and sanitized per-repository failure metadata.
+- Node.js 24 CI runs builds, lint, tests, and a production dependency audit.
+- Test coverage now includes asynchronous API compatibility, polling and rate
+  limiting, archived filtering, structured summaries, and cache integrity.
+
+Changed:
+
+- GitHub Enterprise Server continues to use the synchronous SBOM endpoint for
+  compatibility with servers that do not provide asynchronous generation.
+- Polling honors `Retry-After`, uses bounded backoff, and cancels in-flight API
+  and download requests when collection deadlines expire.
+- Custom CA bundles are applied to redirected SBOM report downloads as well as
+  GitHub API requests.
 
 Fixed:
 
 - Failed or invalid SBOM refreshes no longer replace the last successful cached SBOM.
-- Cache updates are written atomically, write failures are reported, and repository paths are handled case-insensitively.
+- Cache updates are written atomically, preserve existing file permissions,
+  reject invalid retrieval timestamps, report write failures, and handle
+  repository paths case-insensitively.
 - Structured failures now include retry counts from Octokit's retry and throttling plugins.
+- Enterprise, organization, and single-repository discovery failures now
+  produce complete sanitized summaries without exposing SAML authorization URLs.
+- Redirected SBOM downloads validate HTTPS on every redirect and enforce a
+  bounded redirect count.
+- Collection summary write failures no longer replace the original collection
+  error.
 
 ## [2025-12-09] – 0.2.0 - Branch scanning and dependency submission
 
