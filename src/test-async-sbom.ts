@@ -14,7 +14,7 @@ const sbomPayload = {
   }
 };
 
-function collectorWith(mock: MockOctokit, options: { ghes?: boolean; pollTimeout?: number } = {}) {
+function collectorWith(mock: MockOctokit, options: { ghes?: boolean; pollTimeout?: number; overallTimeout?: number; concurrency?: number } = {}) {
   const collector = new SbomCollector({
     token: undefined,
     org: "example-org",
@@ -25,7 +25,8 @@ function collectorWith(mock: MockOctokit, options: { ghes?: boolean; pollTimeout
     delayMsBetweenRepos: 0,
     sbomPollIntervalMs: 0,
     sbomPollTimeoutMs: options.pollTimeout ?? 1000,
-    sbomOverallTimeoutMs: 5000
+    sbomOverallTimeoutMs: options.overallTimeout ?? 5000,
+    concurrency: options.concurrency ?? 5
   });
   (collector as unknown as { octokit: MockOctokit }).octokit = mock;
   return collector;
@@ -160,6 +161,41 @@ async function testRedirectDownload() {
   }
 }
 
+async function testQueuedGenerationStopsAfterOverallTimeout() {
+  let generationRequests = 0;
+  const mock: MockOctokit = {
+    async request(route, parameters) {
+      if (route === "GET /orgs/{org}/repos") {
+        return {
+          status: 200,
+          data: [{ name: "first-repo" }, { name: "queued-repo" }],
+          headers: {}
+        };
+      }
+      if (route === "GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report") {
+        generationRequests++;
+        await new Promise(resolve => setTimeout(resolve, 150));
+        return {
+          status: 201,
+          data: { sbom_url: `https://api.github.com/repos/example-org/${parameters.repo}/dependency-graph/sbom/fetch-report/report-uuid` },
+          headers: {}
+        };
+      }
+      throw new Error(`Unexpected route: ${route}`);
+    }
+  };
+
+  const collector = collectorWith(mock, { overallTimeout: 100, concurrency: 1 });
+  await collector.collect();
+  if (generationRequests !== 1) {
+    throw new Error(`Expected queued work to stop after the overall timeout, got ${generationRequests} generation requests`);
+  }
+  const summary = collector.getSummary();
+  if (summary.failedCount !== 2 || summary.failures.some(failure => failure.category !== "timeout")) {
+    throw new Error(`Expected both timed-out repositories to be reported: ${JSON.stringify(summary)}`);
+  }
+}
+
 async function testGhesSynchronousFallback() {
   let synchronousRequests = 0;
   const mock: MockOctokit = {
@@ -182,6 +218,7 @@ async function main() {
   await testImmediateCompletion();
   await testAsyncPolling();
   await testPollingTimeout();
+  await testQueuedGenerationStopsAfterOverallTimeout();
   await testRedirectDownload();
   await testGhesSynchronousFallback();
   process.stdout.write("Async SBOM tests passed.\n");

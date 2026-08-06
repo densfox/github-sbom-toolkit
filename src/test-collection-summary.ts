@@ -7,7 +7,7 @@ import { SbomCollector } from "./sbomCollector.js";
 type MockResponse = { status: number; data: unknown; headers: Record<string, string> };
 type MockOctokit = { request(route: string, parameters: Record<string, unknown>): Promise<MockResponse> };
 
-async function main() {
+async function testCollectionSummary() {
   const sensitiveUrl = "https://github.com/orgs/example-org/sso?authorization_request=secret-token";
   const mock: MockOctokit = {
     async request(route, parameters) {
@@ -82,7 +82,84 @@ async function main() {
   } finally {
     fs.rmSync(reportDir, { recursive: true, force: true });
   }
+}
 
+async function testRepositoryListingFailure() {
+  const sensitiveUrl = "https://github.com/orgs/example-org/sso?authorization_request=secret-token";
+  const mock: MockOctokit = {
+    async request(route) {
+      if (route === "GET /orgs/{org}/repos") {
+        throw Object.assign(new Error(`Organization access requires SSO: ${sensitiveUrl}`), {
+          status: 403,
+          response: { headers: { "x-github-sso": `required; url=${sensitiveUrl}` } }
+        });
+      }
+      throw new Error(`Unexpected route: ${route}`);
+    }
+  };
+  const collector = new SbomCollector({
+    token: undefined,
+    org: "example-org",
+    syncSboms: true,
+    quiet: true,
+    lightDelayMs: 0
+  });
+  (collector as unknown as { octokit: MockOctokit }).octokit = mock;
+
+  let errorMessage = "";
+  try {
+    await collector.collect();
+  } catch (error) {
+    errorMessage = (error as Error).message;
+  }
+
+  const summary = collector.getSummary();
+  const failure = summary.failures[0];
+  if (!errorMessage || errorMessage.includes("secret-token") || errorMessage.includes("authorization_request")) {
+    throw new Error(`Expected a sanitized repository-listing failure, got: ${errorMessage}`);
+  }
+  if (summary.failedCount !== 1 || summary.successCount !== 0 || summary.finishedAt === undefined ||
+      failure?.repository !== "example-org/*" || failure.category !== "saml_required") {
+    throw new Error(`Repository-listing failure was not reported correctly: ${JSON.stringify(summary)}`);
+  }
+}
+
+async function testSkippedRepositoryIsNotSuccessful() {
+  const mock: MockOctokit = {
+    async request(route) {
+      if (route === "GET /orgs/{org}/repos") {
+        return { status: 200, data: [{ name: "cached-repo", pushed_at: "2026-01-01T00:00:00Z" }], headers: {} };
+      }
+      throw new Error(`Unexpected route: ${route}`);
+    }
+  };
+  const collector = new SbomCollector({
+    token: undefined,
+    org: "example-org",
+    syncSboms: true,
+    quiet: true,
+    lightDelayMs: 0
+  });
+  (collector as unknown as { octokit: MockOctokit; baselineMap: Map<string, unknown> }).octokit = mock;
+  (collector as unknown as { baselineMap: Map<string, unknown> }).baselineMap.set("example-org/cached-repo", {
+    repo: "example-org/cached-repo",
+    org: "example-org",
+    retrievedAt: "2026-01-02T00:00:00Z",
+    repoPushedAt: "2026-01-01T00:00:00Z",
+    packages: []
+  });
+
+  await collector.collect();
+  const summary = collector.getSummary();
+  if (summary.repositoryCount !== 1 || summary.skippedCount !== 1 || summary.successCount !== 0 || summary.failedCount !== 0) {
+    throw new Error(`Skipped repository counts overlap: ${JSON.stringify(summary)}`);
+  }
+}
+
+async function main() {
+  await testCollectionSummary();
+  await testRepositoryListingFailure();
+  await testSkippedRepositoryIsNotSuccessful();
   process.stdout.write("Collection summary tests passed.\n");
 }
 

@@ -218,7 +218,17 @@ export class SbomCollector {
       for (const org of orgs) {
         if (!this.opts.quiet) process.stderr.write(chalk.blue(`Listing repositories for org ${org}`) + "\n");
         if (this.opts.lightDelayMs) await new Promise(r => setTimeout(r, this.opts.lightDelayMs));
-        const repos = this.filterArchivedRepos(org, await this.listOrgRepos(org));
+        let listedRepos: RepoMeta[];
+        try {
+          listedRepos = await this.listOrgRepos(org);
+        } catch (error) {
+          const failure = this.recordFailure(`${org}/*`, error);
+          this.summary.failedCount++;
+          this.summary.repositoryCount = totalRepos;
+          this.summary.finishedAt = new Date().toISOString();
+          throw new Error(`Failed to list repositories for org ${org}: ${this.sanitizedFailureMessage(failure.category, failure.httpStatus)}`);
+        }
+        const repos = this.filterArchivedRepos(org, listedRepos);
         orgRepoMap[org] = repos;
         totalRepos += repos.length;
       }
@@ -412,7 +422,10 @@ export class SbomCollector {
           }
         }
 
-        if (!sbom || sbom.error || refreshFailed || cacheWriteFailed) this.summary.failedCount++; else this.summary.successCount++;
+        if (!skipped) {
+          if (!sbom || sbom.error || refreshFailed || cacheWriteFailed) this.summary.failedCount++;
+          else this.summary.successCount++;
+        }
 
         if (sbom) {
           newSboms.push(sbom);
@@ -513,9 +526,7 @@ export class SbomCollector {
         }
         if (items.length < per_page) done = true; else page++;
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        console.error(`Error listing repos for org ${org} page ${page}: ${msg}`);
-        done = true;
+        throw this.withRequestMetadata(e, this.pluginRetryCount(e) ?? 0);
       }
     }
     return repos;
@@ -589,6 +600,7 @@ export class SbomCollector {
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": "2026-03-10"
     };
+    this.assertPollingDeadline(undefined);
     const generation = await this.octokit!.request("GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report", {
       owner: org,
       repo,
