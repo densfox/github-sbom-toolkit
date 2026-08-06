@@ -160,7 +160,7 @@ export async function runComponentDetectionAndSubmit(octokit: Octokit, tmpDir: s
 
     const componentDetection = new ComponentDetection(octokit, '', componentDetectionBinPath);
 
-    let manifests = await componentDetection.scanAndGetManifests(tmpDir);
+    const manifests = await componentDetection.scanAndGetManifests(tmpDir);
 
     // Get detector configuration inputs
     const detectorName = "Component Detection in GitHub SBOM Toolkit: advanced-security/github-sbom-toolkit";
@@ -181,7 +181,7 @@ export async function runComponentDetectionAndSubmit(octokit: Octokit, tmpDir: s
         id: `${owner}-${repo}-${ref}-${date}-${Math.floor(Math.random() * Number.MAX_SAFE_INTEGER).toString()}`
     };
 
-    let snapshot = new Snapshot(detector, undefined, job);
+    const snapshot = new Snapshot(detector, undefined, job);
     snapshot.ref = `refs/heads/${ref}`;
     snapshot.sha = sha;
 

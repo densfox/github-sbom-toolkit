@@ -55,7 +55,7 @@ export default class ComponentDetection {
         console.debug(`Component-detection binary already exists at ${this.componentDetectionPath}, skipping download.`);
         return;
       }
-    } catch (error) {
+    } catch {
       // File does not exist, proceed to download
     }
 
@@ -69,7 +69,7 @@ export default class ComponentDetection {
       // Write the blob to a file
       console.debug(`Writing binary to file ${this.componentDetectionPath}`);
       await fs.writeFileSync(this.componentDetectionPath, buffer, { mode: 0o755, flag: 'w' });
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error(error);
     }
   }
@@ -109,7 +109,7 @@ export default class ComponentDetection {
             resolve(false);
           }
         });
-      } catch (error: any) {
+      } catch (error: unknown) {
         console.error(error);
         reject(error);
       }
@@ -119,19 +119,19 @@ export default class ComponentDetection {
   public async getManifestsFromResults(file: string, path: string): Promise<Manifest[] | undefined> {
     console.debug(`Reading results from ${file}`);
     const results = await fs.readFileSync(file, 'utf8');
-    let json: any;
+    let json: ComponentDetectionResult;
     try {
       json = JSON.parse(results);
-    } catch (err: any) {
+    } catch (err: unknown) {
       throw new Error(`Failed to parse JSON results from component-detection output file "${file}": ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    let dependencyGraphs: DependencyGraphs = this.normalizeDependencyGraphPaths(json.dependencyGraphs, path);
+    const dependencyGraphs: DependencyGraphs = this.normalizeDependencyGraphPaths(json.dependencyGraphs, path);
 
     return this.processComponentsToManifests(json.componentsFound, dependencyGraphs);
   }
 
-  public processComponentsToManifests(componentsFound: any[], dependencyGraphs: DependencyGraphs): Manifest[] {
+  public processComponentsToManifests(componentsFound: ComponentFound[], dependencyGraphs: DependencyGraphs): Manifest[] {
     // Parse the result file and add the packages to the package cache
     const packageCache = new PackageCache();
     const packages: Array<ComponentDetectionPackage> = [];
@@ -214,7 +214,7 @@ export default class ComponentDetection {
 
   private addPackagesToManifests(packages: Array<ComponentDetectionPackage>, manifests: Array<Manifest>, dependencyGraphs: DependencyGraphs): void {
     packages.forEach((pkg: ComponentDetectionPackage) => {
-      pkg.locationsFoundAt.forEach((location: any) => {
+      pkg.locationsFoundAt.forEach((location: string) => {
         // Use the normalized path (remove leading slash if present)
         let normalizedLocation = location.startsWith('/') ? location.substring(1) : location;
         // Unescape the path, as upstream ComponentDetection emits locationsFoundAt in URL-encoded form
@@ -255,7 +255,7 @@ export default class ComponentDetection {
     return pkg.isDevelopmentDependency ? 'development' : 'runtime'
   }
 
-  public static makePackageUrl(packageUrlJson: any): string {
+  public static makePackageUrl(packageUrlJson: PackageUrlJson | null | undefined): string {
     // Handle case when packageUrlJson is null or undefined
     if (
       !packageUrlJson ||
@@ -325,17 +325,20 @@ export default class ComponentDetection {
       } else {
         throw new Error(`Unsupported platform: ${process.platform}`);
       }
-      latestRelease.data.assets.forEach((asset: any) => {
+      const assets = latestRelease.data.assets as Array<{ name: string; browser_download_url: string }>;
+      assets.forEach((asset) => {
         if (asset.name === assetName) {
           downloadURL = asset.browser_download_url;
         }
       });
 
       return downloadURL;
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error(error);
-      console.debug(error.message);
-      console.debug(error.stack);
+      if (error instanceof Error) {
+        console.debug(error.message);
+        console.debug(error.stack);
+      }
       throw new Error("Failed to download latest release");
     }
   }
@@ -358,7 +361,7 @@ export default class ComponentDetection {
       // Only process own properties
       if (!Object.prototype.hasOwnProperty.call(dependencyGraphs, absPath)) continue;
       // Make the path relative to the baseDir
-      let relPath = path.relative(baseDir, absPath).replace(/\\/g, '/');
+      const relPath = path.relative(baseDir, absPath).replace(/\\/g, '/');
       // Guard against special keys that could lead to prototype injection
       if (relPath === '__proto__' || relPath === 'constructor' || relPath === 'prototype') {
         console.warn(`Skipping unsafe manifest key: ${relPath}`);
@@ -380,8 +383,31 @@ export default class ComponentDetection {
  * Type for referrer objects in topLevelReferrers array
  */
 type TopLevelReferrer = {
-  packageUrl?: any;
+  packageUrl?: PackageUrlJson;
   packageUrlString?: string;
+};
+
+type PackageUrlJson = {
+  Scheme: string;
+  Type: string;
+  Namespace?: string;
+  Name: string;
+  Version?: string;
+  Qualifiers?: Record<string, string>;
+};
+
+type ComponentFound = {
+  component: { id: string; name?: string; type?: string; packageUrl?: PackageUrlJson };
+  isDevelopmentDependency: boolean;
+  topLevelReferrers: TopLevelReferrer[];
+  locationsFoundAt: string[];
+  containerDetailIds: string[];
+  containerLayerIds: string[];
+};
+
+type ComponentDetectionResult = {
+  dependencyGraphs: DependencyGraphs;
+  componentsFound: ComponentFound[];
 };
 
 class ComponentDetectionPackage extends Package {
@@ -420,9 +446,6 @@ export type DependencyGraph = {
  * The top-level dependencyGraphs object: keys are manifest file paths, values are DependencyGraph objects
  */
 export type DependencyGraphs = Record<string, DependencyGraph>;
-
-
-
 
 
 
