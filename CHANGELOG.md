@@ -17,6 +17,8 @@ Added:
 
 Changed:
 
+- ESLint now uses native flat configuration, so `npm run lint` no longer
+  requires the legacy compatibility environment variable.
 - GitHub Enterprise Server continues to use the synchronous SBOM endpoint for
   compatibility with servers that do not provide asynchronous generation.
 - Polling honors `Retry-After`, uses bounded backoff, and cancels in-flight API

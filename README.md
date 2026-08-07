@@ -518,10 +518,10 @@ npm run build
 npm test
 ```
 
-Run lint with the repository's current legacy ESLint configuration:
+Run lint:
 
 ```bash
-ESLINT_USE_FLAT_CONFIG=false npm run lint
+npm run lint
 ```
 
 Alternatively, you can exercise the CLI purely offline using the fixtures (no token required):

@@ -11,7 +11,7 @@
     "build": "tsc --project tsconfig.json",
     "start": "node dist/cli.js",
     "dev": "tsx src/cli.ts",
-    "lint": "eslint . --ext .ts --max-warnings=0",
+    "lint": "eslint . --max-warnings=0",
     "test": "node dist/test-fixture-match.js && node dist/test-branch-search.js && node dist/test-async-sbom.js && node dist/test-octokit-resilience.js && node dist/test-api-compatibility.js && node dist/test-exclude-archived.js && node dist/test-cache-integrity.js && node dist/test-collection-summary.js"
   },
   "engines": {
@@ -36,6 +36,7 @@
     "yargs": "^18.0.0"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.1",
     "@types/inquirer": "^9.0.9",
     "@types/node": "^24.10.1",
     "@types/semver": "^7.7.1",
@@ -43,6 +44,7 @@
     "@typescript-eslint/eslint-plugin": "^8.48.0",
     "@typescript-eslint/parser": "^8.48.1",
     "eslint": "^9.39.1",
+    "globals": "^14.0.0",
     "tsx": "^4.20.6",
     "typescript": "^5.9.3"
   }

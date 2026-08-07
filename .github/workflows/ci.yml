@@ -51,8 +51,6 @@ jobs:
 
       - name: Lint
         run: npm run lint
-        env:
-          ESLINT_USE_FLAT_CONFIG: "false"
 
   production-audit:
     name: Production dependency audit (Node 24)
