@@ -98,6 +98,58 @@ async function testImmediateCompletion() {
   if (results[0]?.error) throw new Error(`Expected immediate completion to succeed: ${results[0].error}`);
 }
 
+async function testTextPlainCompletion() {
+  const mock: MockOctokit = {
+    async request(route) {
+      if (route === "GET /orgs/{org}/repos") return repoListResponse();
+      if (route === "GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report") {
+        return {
+          status: 201,
+          data: { sbom_url: "https://api.github.com/repos/example-org/example-repo/dependency-graph/sbom/fetch-report/report-uuid" },
+          headers: {}
+        };
+      }
+      if (route === "GET /repos/{owner}/{repo}/dependency-graph/sbom/fetch-report/{sbom_uuid}") {
+        return {
+          status: 200,
+          data: JSON.stringify(sbomPayload.sbom),
+          headers: { "content-type": "text/plain; charset=utf-8" }
+        };
+      }
+      throw new Error(`Unexpected route: ${route}`);
+    }
+  };
+
+  const results = await collectorWith(mock).collect();
+  if (results[0]?.error || results[0]?.sbom?.spdxVersion !== "SPDX-2.3") {
+    throw new Error(`Expected text/plain SPDX JSON to succeed: ${results[0]?.error}`);
+  }
+}
+
+async function testMalformedTextCompletion() {
+  const mock: MockOctokit = {
+    async request(route) {
+      if (route === "GET /orgs/{org}/repos") return repoListResponse();
+      if (route === "GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report") {
+        return {
+          status: 201,
+          data: { sbom_url: "https://api.github.com/repos/example-org/example-repo/dependency-graph/sbom/fetch-report/report-uuid" },
+          headers: {}
+        };
+      }
+      if (route === "GET /repos/{owner}/{repo}/dependency-graph/sbom/fetch-report/{sbom_uuid}") {
+        return { status: 200, data: "not-json", headers: { "content-type": "text/plain" } };
+      }
+      throw new Error(`Unexpected route: ${route}`);
+    }
+  };
+
+  const results = await collectorWith(mock).collect();
+  if (!results[0]?.error?.includes("invalid_response")) {
+    throw new Error(`Expected malformed text response to fail validation: ${results[0]?.error}`);
+  }
+}
+
 async function testPollingTimeout() {
   const mock: MockOctokit = {
     async request(route) {
@@ -110,13 +162,13 @@ async function testPollingTimeout() {
         };
       }
       if (route === "GET /repos/{owner}/{repo}/dependency-graph/sbom/fetch-report/{sbom_uuid}") {
-        return { status: 202, data: {}, headers: { "retry-after": "1" } };
+        return { status: 202, data: {}, headers: { "retry-after": "11" } };
       }
       throw new Error(`Unexpected route: ${route}`);
     }
   };
 
-  const collector = collectorWith(mock, { pollTimeout: 1 });
+  const collector = collectorWith(mock, { pollTimeout: 10_000, overallTimeout: 20_000 });
   const results = await collector.collect();
   if (!results[0]?.error?.includes("timeout")) {
     throw new Error(`Expected polling timeout error, got: ${results[0]?.error}`);
@@ -294,6 +346,8 @@ async function testGhesSynchronousFallback() {
 
 async function main() {
   await testImmediateCompletion();
+  await testTextPlainCompletion();
+  await testMalformedTextCompletion();
   await testAsyncPolling();
   await testPollingTimeout();
   await testQueuedGenerationStopsAfterOverallTimeout();

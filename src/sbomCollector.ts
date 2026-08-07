@@ -839,7 +839,15 @@ export class SbomCollector {
   }
 
   private normalizeSbomPayload(data: unknown): { sbom: Sbom & { packages: SbomPackage[] } } {
-    const payload = data as { sbom?: Sbom; spdxVersion?: unknown; packages?: unknown } | undefined;
+    let parsed = data;
+    if (typeof parsed === "string") {
+      try {
+        parsed = JSON.parse(parsed) as unknown;
+      } catch {
+        throw new Error("Downloaded SPDX SBOM response is not valid JSON");
+      }
+    }
+    const payload = parsed as { sbom?: Sbom; spdxVersion?: unknown; packages?: unknown } | undefined;
     const sbom = payload?.sbom ?? (payload?.spdxVersion ? payload as Sbom : undefined);
     if (!sbom || typeof sbom.spdxVersion !== "string" || !Array.isArray(sbom.packages)) {
       throw new Error("Downloaded SBOM is not a valid SPDX JSON document");

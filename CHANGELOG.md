@@ -35,6 +35,8 @@ Fixed:
   produce complete sanitized summaries without exposing SAML authorization URLs.
 - Redirected SBOM downloads validate HTTPS on every redirect and enforce a
   bounded redirect count.
+- Asynchronous SPDX reports returned as JSON text with a `text/plain` content
+  type are parsed before schema validation.
 - Collection summary write failures no longer replace the original collection
   error.
 
