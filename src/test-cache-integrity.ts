@@ -1,6 +1,7 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
+import assert from "node:assert/strict";
 import { SbomCollector } from "./sbomCollector.js";
 import { readAll, writeOne } from "./serialization.js";
 import type { RepositorySbom } from "./types.js";
@@ -18,6 +19,91 @@ function validSbom(repo: string, version: string, retrievedAt = "2026-01-01T00:0
     sbom: { spdxVersion: "SPDX-2.3", packages: [pkg] },
     packages: [pkg]
   };
+}
+
+function canonicalizationFixture(): RepositorySbom {
+  return JSON.parse(fs.readFileSync(path.join(process.cwd(), "fixtures", "canonicalization-sbom.json"), "utf8")) as RepositorySbom;
+}
+
+function serializedBytes(sbom: RepositorySbom): string {
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "sbom-canonical-test-"));
+  try {
+    writeOne(sbom, { outDir: cacheDir });
+    return fs.readFileSync(path.join(cacheDir, "example-org", "canonical-repo", "sbom.json"), "utf8");
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+}
+
+function reversedCanonicalArrays(input: RepositorySbom): RepositorySbom {
+  const reversed = JSON.parse(JSON.stringify(input)) as RepositorySbom;
+  reversed.packages.reverse();
+  reversed.sbom?.packages?.reverse();
+  for (const pkg of reversed.sbom?.packages ?? []) {
+    pkg.externalRefs?.reverse();
+    pkg.checksums?.reverse();
+  }
+  reversed.sbom?.relationships?.reverse();
+  reversed.sbom?.creationInfo?.creators?.reverse();
+  reversed.sbom?.documentDescribes?.reverse();
+  const serialized = reversed as unknown as { branchDiffs?: unknown[] };
+  serialized.branchDiffs?.reverse();
+  return reversed;
+}
+
+function testCanonicalSerialization() {
+  const original = canonicalizationFixture();
+  const reversed = reversedCanonicalArrays(original);
+  if (serializedBytes(original) !== serializedBytes(reversed)) {
+    throw new Error("Equivalent reversed SPDX arrays did not serialize identically");
+  }
+}
+
+function testUnknownFieldsBreakComparatorTies() {
+  const first = validSbom("example-org/canonical-repo", "1.0.0");
+  first.packages = [
+    { name: "same", version: "1.0.0", purl: "pkg:npm/same@1.0.0", metadata: { rank: "b" } },
+    { name: "same", version: "1.0.0", purl: "pkg:npm/same@1.0.0", metadata: { rank: "a" } }
+  ];
+  const second = JSON.parse(JSON.stringify(first)) as RepositorySbom;
+  second.packages.reverse();
+  if (serializedBytes(first) !== serializedBytes(second)) {
+    throw new Error("Unknown package fields did not provide a deterministic comparator tie-breaker");
+  }
+}
+
+function testSerializationDoesNotMutateInput() {
+  const input = canonicalizationFixture();
+  const snapshot = JSON.parse(JSON.stringify(input)) as RepositorySbom;
+  serializedBytes(input);
+  assert.deepStrictEqual(input, snapshot, "Serialization mutated its input");
+}
+
+function testCanonicalRoundTripIsByteStable() {
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "sbom-round-trip-test-"));
+  try {
+    const input = canonicalizationFixture();
+    writeOne(input, { outDir: cacheDir });
+    const filePath = path.join(cacheDir, "example-org", "canonical-repo", "sbom.json");
+    const firstWrite = fs.readFileSync(filePath, "utf8");
+    const loaded = readAll(cacheDir);
+    if (loaded.length !== 1) throw new Error("Canonical SBOM could not be read after writing");
+    writeOne(loaded[0], { outDir: cacheDir });
+    if (fs.readFileSync(filePath, "utf8") !== firstWrite) {
+      throw new Error("Writing, reading, and rewriting an SBOM changed its bytes");
+    }
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+}
+
+function testPackageAdditionChangesSerializedFile() {
+  const original = canonicalizationFixture();
+  const updated = JSON.parse(JSON.stringify(original)) as RepositorySbom;
+  updated.packages.push({ name: "new-package", version: "2.0.0", purl: "pkg:npm/new-package@2.0.0" });
+  if (serializedBytes(original) === serializedBytes(updated)) {
+    throw new Error("A package addition did not change the serialized SBOM");
+  }
 }
 
 function makeCollector(cacheDir: string, mock: MockOctokit) {
@@ -199,6 +285,11 @@ async function testCacheWriteFailureIsReported() {
 }
 
 async function main() {
+  testCanonicalSerialization();
+  testUnknownFieldsBreakComparatorTies();
+  testSerializationDoesNotMutateInput();
+  testCanonicalRoundTripIsByteStable();
+  testPackageAdditionChangesSerializedFile();
   await testFailedRefreshPreservesBaseline();
   await testNewRepositoryFailureDoesNotCreateCache();
   testAtomicWriteFailurePreservesFile();

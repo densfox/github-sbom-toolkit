@@ -1,0 +1,87 @@
+{
+  "repo": "example-org/canonical-repo",
+  "org": "example-org",
+  "retrievedAt": "2026-01-01T00:00:00Z",
+  "packages": [
+    {
+      "name": "duplicate",
+      "version": "1.0.0",
+      "type": "library",
+      "purl": "pkg:npm/duplicate@1.0.0?variant=b"
+    },
+    {
+      "name": "duplicate",
+      "version": "1.0.0",
+      "type": "library",
+      "purl": "pkg:npm/duplicate@1.0.0?variant=a"
+    }
+  ],
+  "sbom": {
+    "spdxVersion": "SPDX-2.3",
+    "creationInfo": {
+      "created": "2026-01-01T00:00:00Z",
+      "creators": ["Tool: z-tool", "Organization: example", "Tool: a-tool"]
+    },
+    "documentDescribes": ["SPDXRef-Package-B", "SPDXRef-Package-A"],
+    "packages": [
+      {
+        "SPDXID": "SPDXRef-Package-B",
+        "name": "duplicate",
+        "version": "1.0.0",
+        "externalRefs": [
+          {
+            "referenceCategory": "SECURITY",
+            "referenceType": "cpe23Type",
+            "referenceLocator": "cpe:2.3:a:example:b:1.0.0:*:*:*:*:*:*:*"
+          },
+          {
+            "referenceCategory": "PACKAGE-MANAGER",
+            "referenceType": "purl",
+            "referenceLocator": "pkg:npm/duplicate@1.0.0?variant=b"
+          }
+        ],
+        "checksums": [
+          { "algorithm": "SHA512", "checksumValue": "bbb" },
+          { "algorithm": "SHA256", "checksumValue": "aaa" }
+        ]
+      },
+      {
+        "SPDXID": "SPDXRef-Package-A",
+        "name": "duplicate",
+        "version": "1.0.0",
+        "externalRefs": [
+          {
+            "referenceCategory": "SECURITY",
+            "referenceType": "cpe23Type",
+            "referenceLocator": "cpe:2.3:a:example:a:1.0.0:*:*:*:*:*:*:*"
+          },
+          {
+            "referenceCategory": "PACKAGE-MANAGER",
+            "referenceType": "purl",
+            "referenceLocator": "pkg:npm/duplicate@1.0.0?variant=a"
+          }
+        ],
+        "checksums": [
+          { "algorithm": "SHA512", "checksumValue": "ddd" },
+          { "algorithm": "SHA256", "checksumValue": "ccc" }
+        ]
+      }
+    ],
+    "relationships": [
+      {
+        "spdxElementId": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBES",
+        "relatedSpdxElement": "SPDXRef-Package-B"
+      },
+      {
+        "spdxElementId": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBES",
+        "relatedSpdxElement": "SPDXRef-Package-A"
+      }
+    ]
+  },
+  "branchDiffs": [
+    { "base": "main", "head": "z-branch", "retrievedAt": "2026-01-01T00:00:00Z", "changes": [] },
+    { "base": "main", "head": "a-branch", "retrievedAt": "2026-01-01T00:00:00Z", "changes": [] }
+  ]
+}

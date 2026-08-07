@@ -58,6 +58,7 @@ export interface Sbom {
   creationInfo?: SbomCreationInfo;
   packages?: SbomSpdxPackage[]; // SPDX packages
   relationships?: SbomRelationship[];
+  documentDescribes?: string[];
   // Some fields GitHub may add (future-proof with index signature)
   [k: string]: unknown;
 }

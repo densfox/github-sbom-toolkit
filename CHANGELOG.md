@@ -28,6 +28,7 @@ Changed:
 
 Fixed:
 
+- Serialized SBOM package metadata, SPDX relationships, and branch diffs now use deterministic ordering to avoid noisy dependency-only refreshes.
 - Failed or invalid SBOM refreshes no longer replace the last successful cached SBOM.
 - Cache updates are written atomically, preserve existing file permissions,
   reject invalid retrieval timestamps, report write failures, and handle

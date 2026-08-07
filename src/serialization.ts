@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { atomicWriteFile } from "./atomicWrite.js";
+import { canonicalizeRepositorySbom } from "./canonicalizeSbom.js";
 import { BranchDependencyDiff, RepositorySbom } from "./types.js";
 
 export interface SerializeOptions {
@@ -18,7 +19,9 @@ export function writeOne(sbom: RepositorySbom, { outDir, flatten = false }: Seri
   assertCacheable(sbom);
   const filePath = cacheFilePath(outDir, sbom.repo, flatten);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  atomicWriteFile(filePath, JSON.stringify(prepareForWrite(sbom), null, 2));
+  const prepared = prepareForWrite(sbom);
+  const canonical = canonicalizeRepositorySbom(prepared);
+  atomicWriteFile(filePath, JSON.stringify(canonical, null, 2));
 }
 
 export function resolveCacheScope(outDir: string, scope?: string): string {
@@ -146,13 +149,13 @@ export function readAll(dir: string, opts: ReadOptions = {}): RepositorySbom[] {
 }
 
 // Convert Maps to plain serializable structures before JSON.stringify
-function prepareForWrite(sbom: RepositorySbom): unknown {
+function prepareForWrite(sbom: RepositorySbom): RepositorySbom {
   const clone: Record<string, unknown> = { ...sbom };
   if (sbom.branchDiffs instanceof Map) {
     // store as array of diff objects for backward compatibility
     clone.branchDiffs = Array.from(sbom.branchDiffs.values());
   }
-  return clone;
+  return clone as unknown as RepositorySbom;
 }
 
 // Convert array representations back into Maps after JSON.parse
